@@ -787,7 +787,7 @@ impl TakoApp {
     }
 
     /// "Setting up worktree" strip that sits on top of the chat composer while a new
-    /// worktree is created (mock: timed, no git). A green bar fills with a light sweeping
+    /// worktree is created (mock: timed, no git). A bar in the theme accent fills with a light sweeping
     /// across it; when done it says ready, then tucks away.
     fn render_wt_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.chat.thread_id;
@@ -815,7 +815,8 @@ impl TakoApp {
         } else {
             "Running setup command".into()
         };
-        let green = t.green;
+        // follows the theme, both while loading and when ready
+        let accent = t.accent;
         let sweep = (ms % 1100.) / 1100.;
         let pulse = 0.55 + 0.45 * (ms / 1000. * std::f32::consts::TAU).sin().abs();
         let h = 34.;
@@ -842,9 +843,9 @@ impl TakoApp {
                         .text_size(px(12.5))
                         .overflow_hidden()
                         .child(if done {
-                            icon("check", 13., green).into_any_element()
+                            icon("check", 13., accent).into_any_element()
                         } else {
-                            div().size(px(7.)).rounded_full().bg(green).opacity(pulse).into_any_element()
+                            div().size(px(7.)).rounded_full().bg(accent).opacity(pulse).into_any_element()
                         })
                         .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(if done { "Worktree ready" } else { "Setting up worktree" }))
                         .child(div().flex_1().min_w_0().truncate().text_color(t.text_3).child(stage))
@@ -857,13 +858,13 @@ impl TakoApp {
                                 .right_0()
                                 .bottom_0()
                                 .h(px(2.))
-                                .bg(crate::theme::alpha(green, 0.15))
+                                .bg(crate::theme::alpha(accent, 0.15))
                                 .child(
                                     div()
                                         .relative()
                                         .h_full()
                                         .w(relative(fill))
-                                        .bg(green)
+                                        .bg(accent)
                                         .overflow_hidden()
                                         .when(!done, |d| {
                                             d.child(

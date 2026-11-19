@@ -254,6 +254,11 @@ impl ChatState {
 }
 
 impl TakoApp {
+    /// Width of the conversation column and its composer (Settings → Appearance → Wider chat).
+    pub fn chat_max_w(&self) -> f32 {
+        if self.pages.settings.bools.get("wideChat").copied().unwrap_or(false) { 1120. } else { 760. }
+    }
+
     /// The composer input used on Home (shared with chat).
     pub fn home_input(&self) -> Entity<TextareaState> {
         self.chat.home_input.clone()
@@ -759,7 +764,7 @@ impl TakoApp {
             .track_scroll(&self.chat.scroll)
             .child(
                 div()
-                    .max_w(px(760.))
+                    .max_w(px(self.chat_max_w()))
                     .mx_auto()
                     .px(px(32.))
                     .pt(px(28.))
@@ -789,7 +794,7 @@ impl TakoApp {
         div().w_full().flex_none().pb(px(16.)).relative()
             .child(canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(
-            div().max_w(px(760.)).mx_auto().px(px(32.)).relative().left(px(gx)).top(px(gy)).when(!shown, |d| d.opacity(0.)).child(
+            div().max_w(px(if home { 760. } else { self.chat_max_w() })).mx_auto().px(px(32.)).relative().left(px(gx)).top(px(gy)).when(!shown, |d| d.opacity(0.)).child(
                 div()
                     .rounded(px(14.))
                     .bg(t.composer_foot)

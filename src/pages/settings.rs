@@ -103,6 +103,7 @@ impl SettingsState {
             ("wtMerged", true),
             ("wtDirty", true),
             ("wtEnv", true),
+            ("wideChat", false),
         ]);
         let sels = HashMap::from([
             ("vmSize", "Medium".to_string()),
@@ -639,6 +640,10 @@ impl TakoApp {
                 .child(auto_row)
                 .child(presets)
                 .child(row(t, false, "Appearance", if auto_on { Some("Auto chooses from the backdrop".into()) } else { None }, mode))
+                .into_any_element(),
+            h3(t, "Layout").into_any_element(),
+            card(t)
+                .child(row(t, true, "Wider chat", Some("Let the conversation and composer use more of the window".into()), self.tgl_pref(t, "wideChat", cx)))
                 .into_any_element(),
             h3(t, "Home scene").into_any_element(),
             card(t).child(row(t, true, "Backdrop", Some("The pixel scene behind the composer".into()), scenes)).into_any_element(),

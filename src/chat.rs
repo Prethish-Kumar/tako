@@ -108,7 +108,14 @@ pub struct ChatState {
     pub tab_scroll: ScrollHandle,
     tab_scrolled_to: Option<(usize, usize)>,
     pending_send: bool,
+    /// Worktrees still being set up (mock), by thread id → when setup started.
+    pub setup: HashMap<usize, std::time::Instant>,
 }
+
+/// Mock worktree setup: how long "Setting up worktree" runs before the agent starts,
+/// and how long the strip takes to tuck away once it's done.
+pub const SETUP_MS: f32 = 2600.;
+const SETUP_OUT_MS: f32 = 220.;
 
 impl ChatState {
     pub fn new(window: &mut Window, cx: &mut Context<TakoApp>) -> Self {
@@ -147,6 +154,7 @@ impl ChatState {
             next_tab: 100,
             entering_tab: None,
             tab_scroll: ScrollHandle::new(),
+            setup: HashMap::new(),
             tab_scrolled_to: None,
             pending_send: false,
         }
@@ -302,6 +310,7 @@ impl TakoApp {
                 },
             );
             self.chat.stored.insert((nid, 0), vec![]);
+            self.chat.setup.insert(nid, std::time::Instant::now());
             self.active = nid;
             self.view = crate::app::View::Chats;
             let threads = self.threads.clone();
@@ -326,9 +335,11 @@ impl TakoApp {
         }
         let steps = data::agent_steps();
         let n = steps.len();
+        // a fresh worktree is still being set up: the agent starts once it's ready
+        let wait = self.chat.setup.get(&id).map(|t0| (SETUP_MS as u64).saturating_sub(t0.elapsed().as_millis() as u64)).unwrap_or(0);
         for (i, s) in steps.into_iter().enumerate() {
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(700 * (i as u64 + 1))).await;
+                cx.background_executor().timer(Duration::from_millis(wait + 700 * (i as u64 + 1))).await;
                 this.update(cx, |this, cx| {
                     let last = i == n - 1;
                     let c = &mut this.chat;
@@ -775,6 +786,103 @@ impl TakoApp {
             )
     }
 
+    /// "Setting up worktree" strip that sits on top of the chat composer while a new
+    /// worktree is created (mock: timed, no git). A green bar fills with a light sweeping
+    /// across it; when done it says ready, then tucks away.
+    fn render_wt_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.chat.thread_id;
+        let t0 = *self.chat.setup.get(&id)?;
+        let ms = t0.elapsed().as_secs_f32() * 1000.;
+        if ms >= SETUP_MS + 900. + SETUP_OUT_MS {
+            self.chat.setup.remove(&id);
+            return None;
+        }
+        window.request_animation_frame();
+        let t = cx.t();
+        let p = (ms / SETUP_MS).min(1.);
+        let done = p >= 1.;
+        // quick start, slows near the end, like real progress
+        let fill = if done { 1. } else { 0.04 + 0.96 * (1. - (1. - p).powf(2.2)) };
+        let out = ((ms - SETUP_MS - 900.) / SETUP_OUT_MS).clamp(0., 1.);
+        let k = 1. - ease_snappy(out);
+        let branch = self.threads.iter().find(|th| th.id == id).map(|th| th.branch.clone()).unwrap_or_default();
+        let stage: SharedString = if done {
+            "Ready".into()
+        } else if p < 0.3 {
+            "Creating worktree".into()
+        } else if p < 0.65 {
+            format!("Checking out {branch}").into()
+        } else {
+            "Running setup command".into()
+        };
+        let green = t.green;
+        let sweep = (ms % 1100.) / 1100.;
+        let pulse = 0.55 + 0.45 * (ms / 1000. * std::f32::consts::TAU).sin().abs();
+        let h = 34.;
+        Some(
+            div()
+                .id("wt-setup")
+                .mx(px(14.))
+                .h(px(h * k))
+                .opacity(k)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .relative()
+                        .h(px(h))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .rounded_t(px(10.))
+                        .border_1()
+                        .border_b_0()
+                        .border_color(t.border)
+                        .bg(t.composer_foot)
+                        .text_size(px(12.5))
+                        .overflow_hidden()
+                        .child(if done {
+                            icon("check", 13., green).into_any_element()
+                        } else {
+                            div().size(px(7.)).rounded_full().bg(green).opacity(pulse).into_any_element()
+                        })
+                        .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(if done { "Worktree ready" } else { "Setting up worktree" }))
+                        .child(div().flex_1().min_w_0().truncate().text_color(t.text_3).child(stage))
+                        .child(div().font_family(MONO).text_size(px(11.5)).text_color(t.text_3).child(format!("{:>3}%", (fill * 100.).round() as u32)))
+                        // progress bar along the bottom edge
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.))
+                                .bg(crate::theme::alpha(green, 0.15))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .h_full()
+                                        .w(relative(fill))
+                                        .bg(green)
+                                        .overflow_hidden()
+                                        .when(!done, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left(relative(sweep * 1.2 - 0.2))
+                                                    .w(relative(0.2))
+                                                    .bg(gpui_kit::white().opacity(0.55)),
+                                            )
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub fn render_composer(&mut self, home: bool, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.t();
         let running = !home && self.chat.running;
@@ -787,6 +895,8 @@ impl TakoApp {
         let slot = if home { self.nav.slot_home.clone() } else { self.nav.slot_chat.clone() };
         // In the fading ghost, this (outgoing) composer travels the same path as the one gliding
         // into the new page, so the two overlap and the copy simply fades off it.
+        let strip = if home || self.nav.ghost { None } else { self.render_wt_setup(window, cx) };
+        let has_strip = strip.is_some();
         let (gx, gy, shown) = if self.nav.ghost { self.nav.ghost_composer_offset(home) } else { self.nav.composer_offset(home) };
         if !shown {
             window.request_animation_frame(); // not measured yet: hide for one frame
@@ -794,7 +904,7 @@ impl TakoApp {
         div().w_full().flex_none().pb(px(16.)).relative()
             .child(canvas(move |b, _, _| slot.set(Some(b)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .child(
-            div().max_w(px(if home { 760. } else { self.chat_max_w() })).mx_auto().px(px(32.)).relative().left(px(gx)).top(px(gy)).when(!shown, |d| d.opacity(0.)).child(
+            div().max_w(px(if home { 760. } else { self.chat_max_w() })).mx_auto().px(px(32.)).relative().left(px(gx)).top(px(gy)).when(!shown, |d| d.opacity(0.)).when(has_strip, |d| d.flex().flex_col()).children(strip).child(
                 div()
                     .rounded(px(14.))
                     .bg(t.composer_foot)

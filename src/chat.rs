@@ -543,7 +543,8 @@ impl TakoApp {
             .px(px(12.))
             .border_b_1()
             .border_color(t.border)
-            .when(!self.sidebar_open, |d| d.pl(px(150.)))
+            // room for the title-bar buttons once the sidebar slides away; follows the slide
+            .when(self.sidebar_k < 1., |d| d.pl(px(12. + 138. * (1. - self.sidebar_k))))
             .child(
                 // The tabs scroll sideways when they don't fit (trackpad swipe, or the mouse wheel).
                 div()

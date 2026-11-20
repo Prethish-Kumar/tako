@@ -62,8 +62,9 @@ Demo projects/chats (no path on disk) stay scripted. Projects added through **Ne
 (open a folder, clone, or start from scratch) are real repositories, and a prompt from Home on
 one of them:
 1. creates a git worktree at `~/.tako/worktrees/<project>/<name>` on a new branch
-   `<project>/<name>`, cloning ignored build caches (`target/`, `node_modules/`, `.venv`, or the
-   paths in `.worktreeinclude`) with copy-on-write — never a slow full copy;
+   `<project>/<name>`. It holds what git tracks — `.gitignore`d folders are left out. To give
+   agents a warm build, list ignored folders (e.g. `target`, `node_modules`) in
+   `.worktreeinclude`; they're cloned with copy-on-write, never copied in full;
 2. starts a coding agent in it (`agent::harness::first_available()`, today omp via `omp acp`)
    and streams its events into the feed;
 3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,

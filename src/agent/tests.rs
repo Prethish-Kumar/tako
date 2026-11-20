@@ -229,7 +229,12 @@ fn projects_worktrees_and_git() {
     assert_eq!(repo.default_branch, "main");
     sh(&repo.root, "printf 'target/\\n' > .gitignore && mkdir -p target/debug && echo cached > target/debug/x && echo one > a.txt && git add -A && git commit -qm base");
     assert!(workspace::open_repo(&home).is_err(), "home isn't a repo");
-    assert_eq!(workspace::cache_dirs(&repo), vec!["target".to_string()]);
+    // ignored folders stay out of worktrees unless .worktreeinclude asks for them
+    assert!(workspace::cache_dirs(&repo).is_empty());
+    let plain = workspace::create_worktree(&repo, "demo", "plain", |_| {}).unwrap();
+    assert!(!plain.path.join("target").exists(), "target/ is gitignored");
+    fs::write(repo.root.join(".worktreeinclude"), "# warm builds\ntarget/\nnot-there\nREADME.md\n").unwrap();
+    assert_eq!(workspace::cache_dirs(&repo), vec!["target".to_string()], "only existing, ignored folders");
 
     let mut steps = vec![];
     let wt = workspace::create_worktree(&repo, "demo", "Fix the login bug!", |s| steps.push(s)).unwrap();
@@ -242,6 +247,7 @@ fn projects_worktrees_and_git() {
     // a second chat with the same name gets its own branch and folder
     let wt2 = workspace::create_worktree(&repo, "demo", "Fix the login bug!", |_| {}).unwrap();
     assert_eq!(wt2.branch, "demo/fix-the-login-bug-2");
+    workspace::remove_worktree(&repo.root, &plain.path, &plain.branch).unwrap();
 
     // edits show up in status with line counts
     let w = &wt.path;

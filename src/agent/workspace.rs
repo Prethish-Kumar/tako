@@ -1,14 +1,13 @@
 //! Projects on disk and per-chat worktrees.
 //!
 //! Each chat gets its own `git worktree` under `~/.tako/worktrees/<project>/<name>` on a new
-//! branch, so agents never edit the same files. Worktrees share the repository's history, so
-//! they're cheap; what makes them slow and big is everything git ignores (`target/`,
-//! `node_modules/`, …). Those folders are cloned from the main checkout with copy-on-write
-//! (APFS `clonefile`, Btrfs/XFS reflinks), which costs almost no disk space and gives the agent
-//! a warm build. If the disk can't do copy-on-write they're simply skipped — never a slow full copy.
+//! branch, so agents never edit the same files. A worktree holds exactly what git tracks:
+//! everything in `.gitignore` (`target/`, `node_modules/`, …) is left out, as git intends.
 //!
-//! Which ignored folders get cloned: `.worktreeinclude` in the repository root (one path per
-//! line, `#` comments), or else `node_modules`, `target` and `.venv` when present.
+//! Opt-in warm builds: list ignored folders in `.worktreeinclude` in the repository root (one
+//! path per line, `#` comments) and they're cloned from the main checkout with copy-on-write
+//! (APFS `clonefile`, Btrfs/XFS reflinks) — almost no disk space, and the agent starts with a
+//! warm build. If the disk can't do copy-on-write they're skipped, never copied in full.
 
 use super::{env, git};
 use std::path::{Path, PathBuf};
@@ -174,12 +173,13 @@ pub fn create_worktree(repo: &Repo, project: &str, name: &str, mut progress: imp
     Ok(Worktree { path, branch })
 }
 
-/// Ignored folders worth cloning into a new worktree (only ones that exist and that git ignores,
-/// so tracked files are never duplicated).
+/// Ignored folders to clone into a new worktree: only what `.worktreeinclude` lists (nothing
+/// without one), and only folders that exist and that git ignores, so tracked files are never
+/// duplicated.
 pub fn cache_dirs(repo: &Repo) -> Vec<String> {
     let listed: Vec<String> = match std::fs::read_to_string(repo.root.join(".worktreeinclude")) {
         Ok(s) => s.lines().map(|l| l.trim().trim_end_matches('/').to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
-        Err(_) => vec!["node_modules".into(), "target".into(), ".venv".into()],
+        Err(_) => vec![],
     };
     listed
         .into_iter()

@@ -70,7 +70,8 @@ for line in sys.stdin:
             open(path, "w").write("hi\nthere\n")
             update(sid, {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Write hello.txt", "kind": "edit", "status": "pending"})
             update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed",
-                         "content": [{"type": "diff", "path": path, "oldText": None, "newText": "hi\nthere\n"}]})
+                         "content": [{"type": "diff", "path": path, "oldText": None, "newText": "hi\nthere\n"},
+                                     {"type": "diff", "path": path, "oldText": None, "newText": "hi\nthere\n"}]})
         if "ask" in text:
             path = os.path.join(os.getcwd(), "asked.txt")
             waiting["perm-1"] = (sid, mid, path)

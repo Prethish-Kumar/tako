@@ -497,6 +497,9 @@ fn content_text(items: &[Value], cwd: &Path) -> String {
             _ => {}
         }
     }
+    // some agents send the same output as more than one content item
+    let mut seen = HashSet::new();
+    out.retain(|s| seen.insert(s.clone()));
     out.join("\n")
 }
 

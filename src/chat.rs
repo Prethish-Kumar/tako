@@ -951,6 +951,86 @@ fn ctx_ring(t: Theme, frac: f32) -> impl IntoElement {
     .mr(px(4.))
 }
 
+/// An agent reply rendered from Markdown: headings, paragraphs, lists, quotes, code, tables.
+fn md_view(src: &str, t: Theme) -> Div {
+    use crate::{md::MdBlock, tools::md_inline};
+    let mut col = div().flex().flex_col().text_size(px(14.)).line_height(px(14. * 1.7)).text_color(t.text);
+    let mut prev_list = false;
+    for (i, b) in crate::md::parse(src).into_iter().enumerate() {
+        let list = matches!(b, MdBlock::Bullet { .. } | MdBlock::Numbered { .. });
+        let mt = if i == 0 { 0. } else if list && prev_list { 2. } else if matches!(b, MdBlock::Heading(..)) { 16. } else { 10. };
+        prev_list = list;
+        let item = |depth: usize, marker: String, text: &str, w: f32| {
+            div()
+                .flex()
+                .pl(px(depth as f32 * 18.))
+                .child(div().w(px(w)).flex_none().text_color(t.text_3).child(marker))
+                .child(div().flex_1().min_w_0().child(md_inline(text, t.text, t)))
+        };
+        let el: AnyElement = match b {
+            MdBlock::Heading(level, text) => div()
+                .text_size(px(match level {
+                    1 => 19.,
+                    2 => 16.5,
+                    _ => 14.5,
+                }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(md_inline(&text, t.text, t))
+                .into_any_element(),
+            MdBlock::Para(text) => div().child(md_inline(&text, t.text, t)).into_any_element(),
+            MdBlock::Bullet { depth, text } => item(depth, "•".into(), &text, 16.).into_any_element(),
+            MdBlock::Numbered { depth, n, text } => item(depth, format!("{n}."), &text, 22.).into_any_element(),
+            MdBlock::Quote(text) => div().pl(px(12.)).border_l_2().border_color(t.accent).child(md_inline(&text, t.text_2, t)).into_any_element(),
+            MdBlock::Rule => div().my(px(4.)).h(px(1.)).bg(t.border).into_any_element(),
+            MdBlock::Code { text, .. } => div()
+                .px(px(14.))
+                .py(px(12.))
+                .bg(if t.light { hsla(0., 0., 0., 0.04) } else { hsla(0., 0., 0., 0.28) })
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(10.))
+                .font_family(MONO)
+                .text_size(px(12.5))
+                .line_height(relative(1.6))
+                .overflow_hidden()
+                .children(text.split('\n').map(|l| div().whitespace_nowrap().child(if l.is_empty() { " ".to_string() } else { l.to_string() })))
+                .into_any_element(),
+            MdBlock::Table { head, rows } => {
+                let row = |cells: &[String], header: bool, last: bool| {
+                    div()
+                        .flex()
+                        .w_full()
+                        .when(!last, |d| d.border_b_1().border_color(t.border))
+                        .when(header, |d| d.bg(t.surface))
+                        .children(cells.iter().map(|c| {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .text_size(px(13.))
+                                .line_height(px(13. * 1.5))
+                                .when(header, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(md_inline(c, t.text, t))
+                        }))
+                };
+                let n = rows.len();
+                div()
+                    .w_full()
+                    .border_1()
+                    .border_color(t.border)
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .child(row(&head, true, n == 0))
+                    .children(rows.iter().enumerate().map(|(k, r)| row(r, false, k + 1 == n)))
+                    .into_any_element()
+            }
+        };
+        col = col.child(div().mt(px(mt)).child(el));
+    }
+    col
+}
+
 fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<TakoApp>) -> impl IntoElement {
     match b {
         Block::User { text, steer } => div()
@@ -972,8 +1052,12 @@ fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<Tako
             )
             .into_any_element(),
         Block::Text(s) => {
-            let italic = s.starts_with('_') && s.ends_with('_');
-            rich_par(s.trim_matches('_'), if italic { t.text_3 } else { t.text }, t, 14., 1.7).when(italic, |d| d.italic()).into_any_element()
+            // "_…_" is tako's own note (Stopped., errors); anything else is the agent's Markdown
+            if s.len() > 1 && s.starts_with('_') && s.ends_with('_') {
+                rich_par(s.trim_matches('_'), t.text_3, t, 14., 1.7).italic().into_any_element()
+            } else {
+                md_view(s, t).into_any_element()
+            }
         }
         Block::Tool { label, body, running, icon: ic } => {
             let body = body.clone();

@@ -8,6 +8,7 @@ mod ctx;
 mod data;
 mod fps;
 mod home;
+mod md;
 mod overlays;
 mod pages;
 mod persist;

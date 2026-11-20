@@ -299,7 +299,7 @@ fn projects_worktrees_and_git() {
     assert_eq!(workspace::repo_name("git@github.com:octo/tako.git"), "tako");
     sh(&repo.root, "git push -q origin main");
     let cloned = workspace::clone_repo(&remote.display().to_string()).unwrap();
-    assert_eq!(cloned.root, home.join("code/remote"));
+    assert_eq!(fs::canonicalize(&cloned.root).unwrap(), fs::canonicalize(home.join("code/remote")).unwrap());
     assert!(workspace::clone_repo(&remote.display().to_string()).is_err(), "already exists");
 
     workspace::remove_worktree(&repo.root, &wt2.path, &wt2.branch).unwrap();
@@ -363,4 +363,65 @@ fn feed_builds_transcript_from_events() {
     assert_eq!(l.blocks.last(), Some(&Block::Text("_rate limited_".into())));
     assert!(matches!(l.apply(Event::Exited { detail: "warming up\nError: not logged in\n".into() }), Signal::Exited));
     assert_eq!(l.blocks.last(), Some(&Block::Text("_omp stopped: Error: not logged in_".into())));
+}
+
+/// End to end with the real omp: a fresh repo → a worktree → omp edits a file in it → git sees
+/// the change and it commits. Needs omp installed and signed in, so it's opt-in:
+/// `cargo test omp_edits_a_file -- --ignored --nocapture` (or scripts/verify-agents.sh).
+#[test]
+#[ignore]
+fn omp_edits_a_file_in_a_worktree() {
+    use super::harness::{Harness, OMP};
+    let exe = OMP.program().expect("omp isn't installed (or not on PATH); set TAKO_OMP=/path/to/omp");
+    println!("omp: {}", exe.display());
+
+    let root = tmp("omp-e2e").join("e2e-demo");
+    let repo = workspace::init_repo(&root).unwrap();
+    identity(&repo.root);
+    sh(&repo.root, "printf 'Demo\\n' > README.md && git add -A && git commit -qm readme");
+    let wt = workspace::create_worktree(&repo, "e2e-demo", "omp end to end check", |s| println!("setup: {s:?}")).unwrap();
+    println!("worktree: {} on {}", wt.path.display(), wt.branch);
+
+    let cfg = SessionConfig { cwd: wt.path.clone(), model: None, effort: None, access: Access::Full };
+    let mut s = OMP.start(&cfg).unwrap();
+    s.prompt("Create a file named hello.txt in the current directory containing exactly the line: hello from omp. Then append a second line to README.md that says: Edited by omp. Do not touch any other files and do not commit.");
+    let t = Instant::now();
+    let mut all = vec![];
+    while t.elapsed() < Duration::from_secs(300) {
+        let ev = s.poll();
+        for e in &ev {
+            match e {
+                Event::Text(t) => print!("{t}"),
+                other => println!("\n[{other:?}]"),
+            }
+        }
+        all.extend(ev);
+        if all.iter().any(|e| matches!(e, Event::TurnEnd { .. } | Event::Exited { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!();
+    assert!(all.iter().any(|e| matches!(e, Event::Ready { .. })), "omp never opened a session: {all:?}");
+    assert!(all.iter().any(|e| matches!(e, Event::TurnEnd { reason } if reason == "end_turn")), "the turn didn't finish: {all:?}");
+
+    let hello = fs::read_to_string(wt.path.join("hello.txt")).expect("omp didn't create hello.txt");
+    assert_eq!(hello.trim(), "hello from omp");
+    let readme = fs::read_to_string(wt.path.join("README.md")).unwrap();
+    assert!(readme.contains("Edited by omp"), "README.md: {readme}");
+    // the main checkout is untouched: the edit happened in the worktree
+    assert!(!repo.root.join("hello.txt").exists());
+
+    let st = git::status(&wt.path).unwrap();
+    println!("git status: {st:?}");
+    assert!(st.iter().any(|f| f.path == "hello.txt" && f.status == 'A'));
+    assert!(st.iter().any(|f| f.path == "README.md" && f.status == 'M' && f.add >= 1));
+    git::stage_all(&wt.path).unwrap();
+    let sha = git::commit(&wt.path, "omp end to end check").unwrap();
+    println!("committed {sha} on {}", wt.branch);
+    assert!(git::status(&wt.path).unwrap().is_empty());
+
+    drop(s);
+    workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).ok();
+    println!("OMP END TO END: PASS");
 }

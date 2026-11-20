@@ -487,7 +487,7 @@ fn content_text(items: &[Value], cwd: &Path) -> String {
             }
             Some("diff") => {
                 let path = it.get("path").and_then(Value::as_str).unwrap_or("");
-                let shown = Path::new(path).strip_prefix(cwd).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+                let shown = relative_to(Path::new(path), cwd);
                 let old = it.get("oldText").and_then(Value::as_str).unwrap_or("");
                 let new = it.get("newText").and_then(Value::as_str).unwrap_or("");
                 let (add, del) = line_delta(old, new);
@@ -498,6 +498,19 @@ fn content_text(items: &[Value], cwd: &Path) -> String {
         }
     }
     out.join("\n")
+}
+
+/// `path` relative to `cwd` when it's inside it, even if one of them goes through a symlink
+/// (on macOS /var is /private/var, and agents often report resolved paths).
+fn relative_to(path: &Path, cwd: &Path) -> String {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let (p, c) = (canon(path), canon(cwd));
+    [path.strip_prefix(cwd).ok(), path.strip_prefix(&c).ok(), p.strip_prefix(&c).ok()]
+        .into_iter()
+        .flatten()
+        .next()
+        .map(|r| r.display().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Rough added / removed line counts between two versions of a file.

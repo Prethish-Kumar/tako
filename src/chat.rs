@@ -1327,7 +1327,7 @@ fn work_view(steps: &[crate::data::Step], working: bool, start_ms: u64, end_ms: 
                 .text_color(t.text_3)
                 .hover(|s| s.bg(t.surface).text_color(t.text_2))
                 .child(if working { spinner(("work-spin", key), 13., t.text_3).into_any_element() } else { icon(if errors > 0 { "x" } else { "stars" }, 15., if errors > 0 { t.red } else { t.text_3 }).into_any_element() })
-                .child(div().flex_shrink().min_w_0().truncate().child(head))
+                .child(div().flex_shrink(1.).min_w_0().truncate().child(head))
                 .child(chev(open, 15.))
                 .child(div().flex_1())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1374,7 +1374,7 @@ fn work_view(steps: &[crate::data::Step], working: bool, start_ms: u64, end_ms: 
                                     .when(s.thought, |d| d.italic())
                                     .when(has_body, |d| d.hover(|h| h.bg(t.surface).text_color(t.text)))
                                     .child(ic)
-                                    .child(div().flex_shrink().min_w_0().truncate().child(step_label(s)))
+                                    .child(div().flex_shrink(1.).min_w_0().truncate().child(step_label(s)))
                                     .when(has_body, |d| d.child(chev(o, 13.)))
                                     .when(has_body, |d| {
                                         d.on_click(cx.listener(move |this, _, _, cx| {

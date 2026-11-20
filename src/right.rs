@@ -27,6 +27,7 @@ pub enum RpView {
     Scm,
     Files,
     Actions,
+    Agents,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -103,6 +104,8 @@ pub struct RightState {
     pub viewed: HashSet<&'static str>,
     /// Real git state of real chats' worktrees, by thread id.
     pub real: HashMap<usize, crate::agent_ui::RealGit>,
+    /// The subagent whose session the Agents view shows.
+    pub agent_sel: Option<String>,
 }
 
 impl RightState {
@@ -138,6 +141,7 @@ impl RightState {
             open_file: None,
             viewed: HashSet::new(),
             real: HashMap::new(),
+            agent_sel: None,
         }
     }
 }
@@ -351,6 +355,7 @@ impl TakoApp {
             RpView::Scm => self.render_scm(window, cx).into_any_element(),
             RpView::Files => self.render_files(cx).into_any_element(),
             RpView::Actions => self.render_actions(cx).into_any_element(),
+            RpView::Agents => self.render_agents(cx).into_any_element(),
         };
         div()
             .w(px(340.))
@@ -369,6 +374,7 @@ impl TakoApp {
     fn render_rp_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.t();
         let n = self.live_changes().len();
+        let running = self.running_subagents();
         let view = self.right.view;
         let btn = |v: RpView, ic: &'static str, title: &'static str| {
             let on = view == v;
@@ -384,7 +390,7 @@ impl TakoApp {
                 .group("rpv")
                 .child(icon(ic, 18., if on { t.text } else { t.text_3 }).group_hover("rpv", move |s| s.text_color(hover_c)))
                 .when(on, |d| d.child(div().absolute().left(px(9.)).right(px(9.)).bottom(px(-1.)).h(px(2.)).rounded(px(2.)).bg(t.text)))
-                .when(v == RpView::Scm && n > 0, |d| {
+                .when(match v { RpView::Scm => n > 0, RpView::Agents => running > 0, _ => false }, |d| {
                     // badge with a 2px ring in the page background
                     d.child(
                         div()
@@ -408,7 +414,7 @@ impl TakoApp {
                                     .line_height(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(white())
-                                    .child(n.to_string()),
+                                    .child(if v == RpView::Agents { running.to_string() } else { n.to_string() }),
                             ),
                     )
                 })
@@ -430,6 +436,7 @@ impl TakoApp {
             .child(btn(RpView::Scm, "branch", "Source control"))
             .child(btn(RpView::Files, "files", "Files"))
             .child(btn(RpView::Actions, "grid", "Actions"))
+            .child(btn(RpView::Agents, "bot", "Subagents"))
     }
 
     // ---------------------------------------------------------------- SCM
@@ -1156,6 +1163,7 @@ pub fn act(app: &mut TakoApp, k: &str, v: &str, window: &mut Window, cx: &mut Co
             app.right.view = match v {
                 "files" => RpView::Files,
                 "actions" => RpView::Actions,
+                "agents" => RpView::Agents,
                 _ => RpView::Scm,
             }
         }

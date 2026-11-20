@@ -1,6 +1,7 @@
 #![allow(dead_code, unused_imports)]
 mod agent;
 mod agent_ui;
+mod agents_panel;
 mod app;
 mod assets;
 mod chat;

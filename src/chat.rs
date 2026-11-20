@@ -211,7 +211,7 @@ impl ChatState {
             let k = self.key();
             self.items.push(FeedItem { key: k, block: b, enter: None, leave: None, h: Rc::default() });
         }
-        self.running = matches!(self.items.last().map(|i| &i.block), Some(Block::Thinking));
+        self.running = crate::data::busy(&self.items.iter().map(|i| i.block.clone()).collect::<Vec<_>>());
         self.scroll_anim = None;
         self.scroll.scroll_to_bottom();
     }
@@ -255,7 +255,7 @@ impl ChatState {
         for &i in live.iter().skip(blocks.len()) {
             self.items[i].leave = Some(Tween::new(260.));
         }
-        self.running = blocks.last() == Some(&Block::Thinking);
+        self.running = crate::data::busy(&blocks);
         if near && self.scroll_anim.is_none() {
             self.scroll_anim = Some((Tween::new(520.), -f32::from(self.scroll.offset().y)));
         }
@@ -672,8 +672,10 @@ impl TakoApp {
                 Block::User { .. } => (22., 28.),
                 Block::Text(_) => (14., 14.),
                 Block::Tool { .. } => (4., 4.),
+                Block::Work { .. } => (6., 6.),
                 Block::Thinking => (0., 0.),
                 Block::Ask { .. } => (8., 10.),
+                Block::Plan { .. } | Block::Agents { .. } => (8., 10.),
             }
         };
         let mut prev_mb = 0.;
@@ -696,7 +698,7 @@ impl TakoApp {
             .iter()
             .zip(gaps)
             .map(|(it, (gt, gb))| {
-                let el = block_view(&it.block, it.key, open.contains(&it.key), t, cx).into_any_element();
+                let el = block_view(&it.block, it.key, &open, t, cx).into_any_element();
                 let natural = it.h.clone();
                 let inner = div().relative().flex_none().pt(px(gt)).pb(px(gb)).child(el).child(measurer(natural.clone()));
                 if let Some((tw, j)) = &it.enter {
@@ -952,7 +954,7 @@ fn ctx_ring(t: Theme, frac: f32) -> impl IntoElement {
 }
 
 /// An agent reply rendered from Markdown: headings, paragraphs, lists, quotes, code, tables.
-fn md_view(src: &str, t: Theme) -> Div {
+pub(crate) fn md_view(src: &str, t: Theme) -> Div {
     use crate::{md::MdBlock, tools::md_inline};
     let mut col = div().flex().flex_col().text_size(px(14.)).line_height(px(14. * 1.7)).text_color(t.text);
     let mut prev_list = false;
@@ -1031,7 +1033,8 @@ fn md_view(src: &str, t: Theme) -> Div {
     col
 }
 
-fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<TakoApp>) -> impl IntoElement {
+fn block_view(b: &Block, key: usize, opened: &HashSet<usize>, t: Theme, cx: &mut Context<TakoApp>) -> impl IntoElement {
+    let open = opened.contains(&key);
     match b {
         Block::User { text, steer } => div()
             .flex()
@@ -1108,6 +1111,92 @@ fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<Tako
                             })),
                     )
                 })
+                .into_any_element()
+        }
+        Block::Work { steps, open: working, start_ms, end_ms } => work_view(steps, *working, *start_ms, *end_ms, key, opened, t, cx),
+        Block::Plan { items } => {
+            use crate::data::AgentStatus;
+            let done = items.iter().filter(|(_, s)| *s == AgentStatus::Done).count();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .px(px(14.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(t.border)
+                .child(div().flex().items_center().gap(px(8.)).mb(px(4.)).text_size(px(12.5)).text_color(t.text_2).child(icon("checks", 15., t.text_2)).child(format!("Plan · {done}/{} done", items.len())))
+                .children(items.iter().map(|(text, st)| {
+                    let (mark, c) = match st {
+                        AgentStatus::Done => ("☑", t.green),
+                        AgentStatus::Running => ("◐", t.accent),
+                        AgentStatus::Failed => ("☒", t.red),
+                        AgentStatus::Pending => ("☐", t.text_3),
+                    };
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .text_size(px(13.))
+                        .line_height(px(13. * 1.6))
+                        .child(div().flex_none().w(px(16.)).text_color(c).child(mark))
+                        .child(div().flex_1().min_w_0().text_color(if *st == AgentStatus::Done { t.text_3 } else { t.text }).when(*st == AgentStatus::Done, |d| d.line_through()).child(text.clone()))
+                }))
+                .into_any_element()
+        }
+        Block::Agents { rows } => {
+            use crate::data::AgentStatus;
+            let running = rows.iter().filter(|r| matches!(r.status, AgentStatus::Pending | AgentStatus::Running)).count();
+            let n = rows.len();
+            let head = format!("{n} subagent{}{}", if n == 1 { "" } else { "s" }, if running > 0 { format!(" · {running} running") } else { " · done".to_string() });
+            div()
+                .flex()
+                .flex_col()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.surface)
+                .overflow_hidden()
+                .child(div().flex().items_center().gap(px(8.)).px(px(14.)).py(px(9.)).border_b_1().border_color(t.border).text_size(px(12.5)).text_color(t.text_2).child(icon("bot", 15., t.text_2)).child(head))
+                .children(rows.iter().enumerate().map(|(i, r)| {
+                    let id = r.id.clone();
+                    let status: AnyElement = match r.status {
+                        AgentStatus::Done => icon("check", 14., t.green).into_any_element(),
+                        AgentStatus::Failed => icon("x", 14., t.red).into_any_element(),
+                        AgentStatus::Running => spinner(("agent-spin", key * 64 + i), 13., t.text_2).into_any_element(),
+                        AgentStatus::Pending => div().size(px(13.)).flex_none().rounded_full().border_1().border_color(t.text_3).into_any_element(),
+                    };
+                    div()
+                        .id(("agent-row", key * 64 + i))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .when(i + 1 < n, |d| d.border_b_1().border_color(t.border))
+                        .hover(|d| d.bg(t.surface_hover))
+                        .child(status)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(div().flex_none().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(r.id.clone()))
+                                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_3).child(r.kind.clone())),
+                                )
+                                .child(div().truncate().text_size(px(12.5)).text_color(t.text_2).child(r.activity.clone())),
+                        )
+                        .child(div().flex_none().font_family(MONO).text_size(px(11.5)).text_color(t.text_3).child(r.stats.clone()))
+                        .child(icon("chev-r", 14., t.text_3))
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_subagent(&id, cx)))
+                }))
                 .into_any_element()
         }
         Block::Ask { request, title, detail, options, answer } => {
@@ -1187,4 +1276,149 @@ fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<Tako
             )
             .into_any_element(),
     }
+}
+
+/// One step's label: tool label, or the first line of a stretch of reasoning.
+fn step_label(s: &crate::data::Step) -> String {
+    if s.thought {
+        let line = s.body.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Thinking");
+        line.trim_matches(|c| c == '*' || c == '#' || c == ' ').chars().take(160).collect()
+    } else {
+        s.label.clone()
+    }
+}
+
+/// The agent's work between two replies as one row: "Worked for 12s · 6 tool calls", or the
+/// current step while it runs. Click to list the steps; click a step to see its output.
+fn work_view(steps: &[crate::data::Step], working: bool, start_ms: u64, end_ms: u64, key: usize, opened: &HashSet<usize>, t: Theme, cx: &mut Context<TakoApp>) -> AnyElement {
+    let open = opened.contains(&key);
+    let tools = steps.iter().filter(|s| !s.thought).count();
+    let errors = steps.iter().filter(|s| s.error).count();
+    let head: String = if working {
+        steps.iter().rev().find(|s| s.running).or(steps.last()).map(step_label).unwrap_or_else(|| "Working".into())
+    } else {
+        let secs = end_ms.saturating_sub(start_ms);
+        let mut parts = vec![if secs >= 1000 { format!("Worked for {}", crate::agent::feed::fmt_duration(secs)) } else { "Worked".to_string() }];
+        if tools > 0 {
+            parts.push(format!("{tools} tool call{}", if tools == 1 { "" } else { "s" }));
+        } else {
+            parts.push("thought".into());
+        }
+        if errors > 0 {
+            parts.push(format!("{errors} failed"));
+        }
+        parts.join(" · ")
+    };
+    let chev = |o: bool, size: f32| svg().path("icons/chev-r.svg").size(px(size)).flex_none().text_color(t.text_3).with_transformation(Transformation::rotate(gpui_kit::radians(if o { std::f32::consts::FRAC_PI_2 } else { 0. })));
+    let opened: Vec<bool> = (0..steps.len()).map(|k| opened.contains(&step_key(key, k))).collect();
+    div()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(("work", key))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(8.))
+                .py(px(6.))
+                .mx(px(-8.))
+                .rounded(px(8.))
+                .text_color(t.text_3)
+                .hover(|s| s.bg(t.surface).text_color(t.text_2))
+                .child(if working { spinner(("work-spin", key), 13., t.text_3).into_any_element() } else { icon(if errors > 0 { "x" } else { "stars" }, 15., if errors > 0 { t.red } else { t.text_3 }).into_any_element() })
+                .child(div().flex_shrink().min_w_0().truncate().child(head))
+                .child(chev(open, 15.))
+                .child(div().flex_1())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.chat.open_tools.remove(&key) {
+                        this.chat.open_tools.insert(key);
+                    }
+                    cx.notify();
+                })),
+        )
+        .when(open, |d| {
+            d.child(
+                div()
+                    .mt(px(4.))
+                    .mb(px(6.))
+                    .ml(px(6.))
+                    .pl(px(14.))
+                    .border_l_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .children(steps.iter().enumerate().map(|(k, s)| {
+                        let sub = step_key(key, k);
+                        let o = opened[k];
+                        let has_body = !s.body.trim().is_empty() && !(s.thought && s.body.trim() == step_label(s));
+                        let ic: AnyElement = if s.running {
+                            spinner(("step-spin", sub), 12., t.text_3).into_any_element()
+                        } else {
+                            icon(if s.error { "x" } else { s.icon }, 14., if s.error { t.red } else { t.text_3 }).into_any_element()
+                        };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id(("step", sub))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.))
+                                    .px(px(6.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .text_size(px(13.))
+                                    .text_color(if s.thought { t.text_3 } else { t.text_2 })
+                                    .when(s.thought, |d| d.italic())
+                                    .when(has_body, |d| d.hover(|h| h.bg(t.surface).text_color(t.text)))
+                                    .child(ic)
+                                    .child(div().flex_shrink().min_w_0().truncate().child(step_label(s)))
+                                    .when(has_body, |d| d.child(chev(o, 13.)))
+                                    .when(has_body, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            if !this.chat.open_tools.remove(&sub) {
+                                                this.chat.open_tools.insert(sub);
+                                            }
+                                            cx.notify();
+                                        }))
+                                    }),
+                            )
+                            .when(o && has_body, |d| {
+                                if s.thought {
+                                    d.child(div().ml(px(29.)).mb(px(6.)).text_size(px(13.)).text_color(t.text_3).child(md_view(&s.body, t)))
+                                } else {
+                                    d.child(
+                                        div()
+                                            .mt(px(2.))
+                                            .mb(px(8.))
+                                            .ml(px(29.))
+                                            .px(px(12.))
+                                            .py(px(10.))
+                                            .max_h(px(320.))
+                                            .overflow_hidden()
+                                            .bg(if t.light { hsla(0., 0., 0., 0.04) } else { hsla(0., 0., 0., 0.28) })
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .rounded(px(8.))
+                                            .font_family(MONO)
+                                            .text_size(px(11.5))
+                                            .line_height(relative(1.6))
+                                            .children(s.body.lines().take(60).map(|l| {
+                                                let c = if l.starts_with('$') { t.text } else if l.starts_with('✓') { t.green } else if l.starts_with('✗') { t.red } else { t.text_2 };
+                                                div().text_color(c).child(l.to_string())
+                                            })),
+                                    )
+                                }
+                            })
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+/// `open_tools` key of step `k` inside the work row with feed key `key`.
+fn step_key(key: usize, k: usize) -> usize {
+    (1 << 40) | (key << 12) | k
 }

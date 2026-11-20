@@ -68,6 +68,49 @@ impl PermissionOption {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+/// One step a subagent took.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubTool {
+    pub tool: String,
+    pub args: String,
+    pub error: bool,
+    /// When it finished (ms since epoch); 0 while running. Used to merge repeated reports.
+    pub end_ms: u64,
+}
+
+/// A snapshot of a subagent the main agent started. Reports are partial: empty / zero fields
+/// mean "not reported this time", and `tools` / `output` hold only the latest few entries —
+/// the transcript builder merges them into the full history.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Subagent {
+    pub id: String,
+    /// Kind of agent ("scout", …).
+    pub agent: String,
+    pub model: String,
+    pub status: SubStatus,
+    pub task: String,
+    /// The tool it's running right now.
+    pub current: Option<SubTool>,
+    pub tools: Vec<SubTool>,
+    pub output: Vec<String>,
+    pub tool_count: u32,
+    pub requests: u32,
+    pub tokens: u64,
+    pub cost: f64,
+    pub duration_ms: u64,
+    pub context_tokens: u64,
+    pub context_window: u64,
+}
+
 /// What a session reports. Text and thoughts arrive as deltas to append.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -80,6 +123,13 @@ pub enum Event {
     ToolUpdate { id: String, title: Option<String>, status: Option<ToolStatus>, output: Option<String> },
     /// The agent wants approval. Answer with `AgentSession::answer(request, Some(option.id))`.
     Permission { request: u64, title: String, detail: Option<String>, options: Vec<PermissionOption> },
+    /// The agent's task list, replaced whole each time. Status: pending / in_progress / completed.
+    Plan(Vec<(String, String)>),
+    /// Context use and cost of the whole session so far.
+    Usage { used: u64, size: u64, cost: Option<f64> },
+    /// Subagents the agent started (`spawned`, from the call that started them) or progress on
+    /// ones already running (e.g. from a call that waits on them). `call` is that tool call's id.
+    Subagents { call: String, spawned: bool, agents: Vec<Subagent> },
     /// The agent finished responding to a prompt: "end_turn", "cancelled", "max_tokens",
     /// "max_turn_requests", "refusal", or "error".
     TurnEnd { reason: String },

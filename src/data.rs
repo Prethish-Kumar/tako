@@ -76,6 +76,50 @@ pub enum Block {
     /// The agent asks for approval. `options` are (option id, label, allows);
     /// `answer` is the chosen label once answered.
     Ask { request: u64, title: String, detail: Option<String>, options: Vec<(String, String, bool)>, answer: Option<String> },
+    /// The agent's work between two replies (tool calls and reasoning), shown as one
+    /// collapsible row. `open` while it's still going; times are ms since the epoch.
+    Work { steps: Vec<Step>, open: bool, start_ms: u64, end_ms: u64 },
+    /// The agent's task list; updates in place while the turn runs.
+    Plan { items: Vec<(String, AgentStatus)> },
+    /// Subagents the agent started, one row each (details live in the chat's subagent list).
+    Agents { rows: Vec<AgentRow> },
+}
+
+/// One step inside a `Block::Work`: a tool call, or a stretch of the agent's reasoning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step {
+    pub label: String,
+    /// Tool output (body markup: "$ …", "✓ …", "✗ …"), or the reasoning text.
+    pub body: String,
+    pub icon: &'static str,
+    pub running: bool,
+    pub error: bool,
+    pub thought: bool,
+}
+
+/// The agent is still working: the transcript ends in "Thinking" or an open work row.
+pub fn busy(blocks: &[Block]) -> bool {
+    matches!(blocks.last(), Some(Block::Thinking) | Some(Block::Work { open: true, .. }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRow {
+    pub id: String,
+    /// Agent kind and model, e.g. "scout · gpt-6-luna".
+    pub kind: String,
+    pub status: AgentStatus,
+    /// What it's doing now (or its last output line once done).
+    pub activity: String,
+    /// "35 tools · $0.01 · 1m 12s"
+    pub stats: String,
 }
 
 #[derive(Clone, Debug)]

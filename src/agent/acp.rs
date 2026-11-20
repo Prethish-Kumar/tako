@@ -8,7 +8,7 @@
 
 use super::{
     env,
-    harness::{Access, AgentSession, Event, Harness, PermissionOption, SessionConfig, ToolStatus},
+    harness::{Access, AgentSession, Event, Harness, PermissionOption, SessionConfig, SubStatus, SubTool, Subagent, ToolStatus},
 };
 use serde_json::{Value, json};
 use std::{
@@ -76,6 +76,10 @@ struct State {
     next_ask: u64,
     /// Tool calls we've announced, so a stray update can still start one.
     tools: HashSet<String>,
+    /// Tool calls that start or wait on subagents: reported as `Event::Subagents`, not tool rows.
+    subagent_calls: HashSet<String>,
+    /// Tool calls shown some other way (todo → the plan card).
+    hidden_calls: HashSet<String>,
 }
 
 struct Shared {
@@ -444,9 +448,30 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
                 sh.emit(Event::Thought(t));
             }
         }
+        "plan" => {
+            let entries = u.get("entries").and_then(Value::as_array).map(|a| a.iter().map(|e| (text(e, "content"), text(e, "status"))).collect()).unwrap_or_default();
+            sh.emit(Event::Plan(entries));
+        }
+        "usage_update" => {
+            let cost = u.get("cost").and_then(|c| c.get("amount").and_then(Value::as_f64).or(c.as_f64()));
+            sh.emit(Event::Usage { used: num(u, "used") as u64, size: num(u, "size") as u64, cost });
+        }
         "tool_call" | "tool_call_update" => {
             let Some(id) = u.get("toolCallId").and_then(Value::as_str).map(str::to_string) else { return };
-            let title = u.get("title").and_then(Value::as_str).map(str::to_string);
+            if subagent_call(sh, &id, u) {
+                return;
+            }
+            // the todo tool's list arrives as `plan` updates, shown as the plan card
+            {
+                let mut st = sh.state.lock().unwrap();
+                if u.get("name").and_then(Value::as_str) == Some("todo") {
+                    st.hidden_calls.insert(id.clone());
+                }
+                if st.hidden_calls.contains(&id) {
+                    return;
+                }
+            }
+            let title = u.get("title").and_then(Value::as_str).map(|t| tool_label(u.get("name").and_then(Value::as_str), t, u.get("rawInput")));
             let status = u.get("status").and_then(Value::as_str).map(tool_status);
             let output = u.get("content").and_then(Value::as_array).map(|c| content_text(c, &sh.cwd)).filter(|s| !s.is_empty());
             let new = sh.state.lock().unwrap().tools.insert(id.clone());
@@ -454,7 +479,8 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
                 sh.emit(Event::ToolStart {
                     id: id.clone(),
                     title: title.clone().unwrap_or_else(|| "Tool".into()),
-                    kind: u.get("kind").and_then(Value::as_str).unwrap_or("other").to_string(),
+                    // the tool's own name when we know it ("read", "bash"…), else ACP's kind
+                    kind: u.get("name").or(u.get("kind")).and_then(Value::as_str).unwrap_or("other").to_string(),
                 });
             }
             let status = status.filter(|s| *s != ToolStatus::Pending);
@@ -464,6 +490,139 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
         }
         _ => {}
     }
+}
+
+/// omp's subagent tools: `task` starts subagents and reports their progress in
+/// `rawOutput.details.progress`; `wait` polls background jobs (`details.jobs`). Both become
+/// `Event::Subagents` instead of tool rows. Returns true if the update was one of these.
+fn subagent_call(sh: &Shared, id: &str, u: &Value) -> bool {
+    let name = u.get("name").and_then(Value::as_str);
+    let details = u.get("rawOutput").and_then(|r| r.get("details"));
+    let progress = details.and_then(|d| d.get("progress")).and_then(Value::as_array);
+    let jobs = details.and_then(|d| d.get("jobs")).and_then(Value::as_array);
+    let known = {
+        let mut st = sh.state.lock().unwrap();
+        if matches!(name, Some("task") | Some("wait")) || progress.is_some() || jobs.is_some() {
+            st.subagent_calls.insert(id.to_string());
+        }
+        st.subagent_calls.contains(id)
+    };
+    if !known {
+        return false;
+    }
+    if let Some(p) = progress {
+        sh.emit(Event::Subagents { call: id.to_string(), spawned: true, agents: p.iter().map(subagent_from_progress).collect() });
+    } else if let Some(j) = jobs {
+        let agents: Vec<Subagent> = j.iter().filter(|j| j.get("type").and_then(Value::as_str).is_none_or(|t| t == "task")).map(subagent_from_job).collect();
+        if !agents.is_empty() {
+            sh.emit(Event::Subagents { call: id.to_string(), spawned: false, agents });
+        }
+    } else if u.get("status").and_then(Value::as_str) == Some("failed") {
+        let why = u.get("content").and_then(Value::as_array).map(|c| content_text(c, &sh.cwd)).unwrap_or_default();
+        sh.emit(Event::Error(if why.is_empty() { "Subagents failed to start".into() } else { format!("Subagents failed: {why}") }));
+    }
+    true
+}
+
+fn num(v: &Value, key: &str) -> f64 {
+    v.get(key).and_then(Value::as_f64).unwrap_or(0.)
+}
+
+fn text(v: &Value, key: &str) -> String {
+    v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+fn sub_status(s: &str) -> SubStatus {
+    match s {
+        "running" | "in_progress" | "started" => SubStatus::Running,
+        "completed" | "done" | "success" | "succeeded" => SubStatus::Done,
+        "failed" | "error" | "aborted" | "cancelled" | "canceled" | "timeout" => SubStatus::Failed,
+        _ => SubStatus::Pending,
+    }
+}
+
+fn subagent_from_progress(p: &Value) -> Subagent {
+    let task = if p.get("assignment").and_then(Value::as_str).is_some() { text(p, "assignment") } else { text(p, "task") };
+    let current = p.get("currentTool").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|t| SubTool { tool: t.to_string(), args: text(p, "currentToolArgs"), error: false, end_ms: 0 });
+    Subagent {
+        id: text(p, "id"),
+        agent: text(p, "agent"),
+        model: p.get("resolvedModel").or(p.get("modelRole")).and_then(Value::as_str).unwrap_or("").to_string(),
+        status: sub_status(&text(p, "status")),
+        task: task.trim_start_matches("Complete assignment thoroughly:").trim().to_string(),
+        current,
+        tools: p
+            .get("recentTools")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|t| SubTool { tool: text(t, "tool"), args: text(t, "args"), error: t.get("isError").and_then(Value::as_bool).unwrap_or(false), end_ms: num(t, "endMs") as u64 })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        output: p.get("recentOutput").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        tool_count: num(p, "toolCount") as u32,
+        requests: num(p, "requests") as u32,
+        tokens: num(p, "tokens") as u64,
+        cost: num(p, "cost"),
+        duration_ms: num(p, "durationMs") as u64,
+        context_tokens: num(p, "contextTokens") as u64,
+        context_window: num(p, "contextWindow") as u64,
+    }
+}
+
+fn subagent_from_job(j: &Value) -> Subagent {
+    Subagent {
+        id: text(j, "id"),
+        model: text(j, "resolvedModel"),
+        status: sub_status(&text(j, "status")),
+        requests: num(j, "requests") as u32,
+        cost: num(j, "cost"),
+        duration_ms: num(j, "durationMs") as u64,
+        context_tokens: num(j, "contextTokens") as u64,
+        context_window: num(j, "contextWindow") as u64,
+        ..Default::default()
+    }
+}
+
+/// A readable one-line label for a tool call, from its name and input when the agent's own
+/// title is terse ("edit"), noisy ("read: x") or multi-line (a whole script).
+fn tool_label(name: Option<&str>, title: &str, input: Option<&Value>) -> String {
+    let arg = |k: &str| input.and_then(|i| i.get(k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let file = |p: &str| p.trim_start_matches("local://").to_string();
+    let first_line = title.lines().next().unwrap_or("").trim();
+    let label = match name {
+        Some("read") => arg("path").map(|p| format!("Read {}", file(p))),
+        Some("write") => arg("path").map(|p| format!("Write {}", file(p))),
+        Some("edit") => arg("path").or_else(|| arg("input").and_then(|s| s.strip_prefix('[')).and_then(|s| s.split(['#', ']']).next())).map(|p| format!("Edit {}", file(p))),
+        Some("grep") => arg("pattern").map(|p| match arg("path") {
+            Some(path) => format!("Grep `{p}` in {path}"),
+            None => format!("Grep `{p}`"),
+        }),
+        Some("glob") => arg("path").or(arg("pattern")).map(|p| format!("Find {p}")),
+        Some("bash") => arg("command").map(|c| format!("$ {}", c.lines().next().unwrap_or(c))),
+        Some("eval") => {
+            let lang = match arg("language") {
+                Some("py" | "python") => "Python",
+                Some("js" | "javascript" | "ts") => "JavaScript",
+                Some(l) => l,
+                None => "code",
+            };
+            Some(match arg("title") {
+                Some(t) => format!("Run {lang}: {t}"),
+                None => format!("Run {lang}"),
+            })
+        }
+        Some("web_search") => arg("query").map(|q| format!("Search the web: {q}")),
+        Some("fetch" | "web_fetch") => arg("url").map(|u| format!("Fetch {u}")),
+        _ => None,
+    };
+    label.unwrap_or_else(|| first_line.chars().take(200).collect())
+}
+
+#[cfg(test)]
+pub fn tool_label_for_test(name: Option<&str>, title: &str, input: &Value) -> String {
+    tool_label(name, title, Some(input))
 }
 
 fn tool_status(s: &str) -> ToolStatus {

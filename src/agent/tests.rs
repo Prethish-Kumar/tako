@@ -31,7 +31,7 @@ fn identity(dir: &Path) {
 
 /// A tiny ACP agent: streams a thought, text and a tool call, really writes a file when the
 /// prompt says "write", asks permission when it says "ask", and honours session/cancel.
-const FAKE_AGENT: &str = r#"
+const FAKE_AGENT: &str = r###"
 import json, sys, os, threading
 def send(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -62,6 +62,24 @@ for line in sys.stdin:
         sid = m["params"]["sessionId"]; text = m["params"]["prompt"][0]["text"]
         if "slow" in text:
             pending_prompt[0] = mid; continue
+        if "subagents" in text:
+            def prog(st_a, st_b, tools_a, out_a, cur=None):
+                a = {"index": 0, "id": "Alpha", "agent": "scout", "modelRole": "smol", "resolvedModel": "prov/model-x:high", "status": st_a,
+                     "task": "Complete assignment thoroughly:\n\nMap the UI", "assignment": "Map the UI",
+                     "recentTools": tools_a, "recentOutput": out_a, "toolCount": len(tools_a), "requests": 2, "tokens": 1500, "cost": 0.004,
+                     "durationMs": 0, "contextTokens": 1200, "contextWindow": 272000}
+                if cur: a["currentTool"] = cur[0]; a["currentToolArgs"] = cur[1]
+                b = {"index": 1, "id": "Beta", "agent": "scout", "status": st_b, "task": "Map the API", "recentTools": [], "recentOutput": []}
+                return {"content": [{"type": "text", "text": "Running agent Alpha..."}], "details": {"progress": [a, b], "results": []}}
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "task1", "name": "task", "title": "task", "kind": "other", "status": "pending", "rawInput": {"tasks": []}})
+            t1 = {"tool": "read", "args": "README.md", "isError": False, "endMs": 10}
+            t2 = {"tool": "grep", "args": "src", "isError": True, "endMs": 20}
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "task1", "status": "in_progress", "rawOutput": prog("running", "pending", [t1], ["- first line"], ("grep", "src"))})
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "wait1", "name": "wait", "title": "wait", "kind": "other", "status": "pending", "rawInput": {}})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "wait1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "## Still Running (2)"}}],
+                         "rawOutput": {"details": {"op": "wait", "jobs": [{"id": "Beta", "type": "task", "status": "running", "durationMs": 6400, "requests": 1, "cost": 0.001}]}}})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "task1", "status": "completed", "rawOutput": prog("completed", "failed", [t2], ["- second line"])})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}); continue
         update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}})
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "world"}})
@@ -86,7 +104,7 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": pending_prompt[0], "result": {"stopReason": "cancelled"}}); pending_prompt[0] = None
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}})
-"#;
+"###;
 
 fn start_fake(dir: &Path, access: Access) -> Box<dyn AgentSession> {
     let script = dir.join("fake_agent.py");
@@ -347,14 +365,23 @@ fn feed_builds_transcript_from_events() {
     assert_eq!(l.blocks.last(), Some(&Block::Thinking), "Thinking stays last while busy");
     assert!(matches!(l.apply(Event::TurnEnd { reason: "end_turn".into() }), Signal::TurnEnd));
     l.thinking(false);
+    // tool calls fold into work rows between the replies; times aside, the transcript is:
+    let mut b = l.blocks.clone();
+    for x in b.iter_mut() {
+        if let Block::Work { start_ms, end_ms, .. } = x {
+            assert!(*end_ms >= *start_ms && *start_ms > 0);
+            (*start_ms, *end_ms) = (0, 0);
+        }
+    }
+    let step = |label: &str, body: &str, icon: &'static str, error: bool| crate::data::Step { label: label.into(), body: body.into(), icon, running: false, error, thought: false };
     assert_eq!(
-        l.blocks,
+        b,
         vec![
             Block::User { text: "fix it".into(), steer: false },
             Block::Text("Looking now.".into()),
-            Block::Tool { label: "Read src/main.rs".into(), body: "src/main.rs".into(), running: false, icon: "file" },
+            Block::Work { steps: vec![step("Read src/main.rs", "src/main.rs", "file", false)], open: false, start_ms: 0, end_ms: 0 },
             Block::Text("Found it.".into()),
-            Block::Tool { label: "Edit".into(), body: "✗ failed".into(), running: false, icon: "edit" },
+            Block::Work { steps: vec![step("Edit", "", "edit", true)], open: false, start_ms: 0, end_ms: 0 },
             Block::Ask {
                 request: 1,
                 title: "Run tests".into(),
@@ -432,4 +459,116 @@ fn omp_edits_a_file_in_a_worktree() {
     drop(s);
     workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).ok();
     println!("OMP END TO END: PASS");
+}
+
+#[test]
+fn acp_subagents_become_events_not_tool_rows() {
+    use super::harness::{SubStatus, Subagent};
+    let dir = tmp("sub");
+    let mut s = start_fake(&dir, Access::Full);
+    s.prompt("use subagents");
+    let ev = collect(&mut s, turn_end);
+    assert!(!ev.iter().any(|e| matches!(e, Event::ToolStart { .. } | Event::ToolUpdate { .. })), "task / wait aren't tool rows: {ev:?}");
+    let subs: Vec<(String, bool, Vec<Subagent>)> = ev.iter().filter_map(|e| if let Event::Subagents { call, spawned, agents } = e { Some((call.clone(), *spawned, agents.clone())) } else { None }).collect();
+    assert_eq!(subs.len(), 3);
+    let (call, spawned, a) = &subs[0];
+    assert_eq!((call.as_str(), *spawned), ("task1", true));
+    assert_eq!(a[0].id, "Alpha");
+    assert_eq!(a[0].task, "Map the UI");
+    assert_eq!(a[0].model, "prov/model-x:high");
+    assert_eq!(a[0].status, SubStatus::Running);
+    assert_eq!(a[0].current.as_ref().map(|c| (c.tool.as_str(), c.args.as_str())), Some(("grep", "src")));
+    assert_eq!(a[0].tools[0].tool, "read");
+    assert_eq!((a[0].tokens, a[0].cost, a[0].context_window), (1500, 0.004, 272000));
+    assert_eq!(a[1].status, SubStatus::Pending);
+    let (call, spawned, a) = &subs[1];
+    assert_eq!((call.as_str(), *spawned, a.len()), ("wait1", false, 1));
+    assert_eq!((a[0].id.as_str(), a[0].status, a[0].duration_ms), ("Beta", SubStatus::Running, 6400));
+    assert_eq!(subs[2].2[1].status, SubStatus::Failed);
+}
+
+#[test]
+fn feed_subagent_card_merges_history() {
+    use super::{
+        feed::Live,
+        harness::{SubStatus, SubTool, Subagent},
+    };
+    use crate::data::{AgentStatus, Block};
+    let tool = |t: &str, ms: u64| SubTool { tool: t.into(), args: "x".into(), error: false, end_ms: ms };
+    let mut l = Live::new(0, vec![Block::User { text: "go".into(), steer: false }]);
+    l.thinking(true);
+    let a = Subagent { id: "Alpha".into(), agent: "scout".into(), model: "prov/model-x:high".into(), status: SubStatus::Running, task: "Map".into(), tools: vec![tool("read", 1)], output: vec!["one".into()], tool_count: 1, current: Some(tool("grep", 0)), ..Default::default() };
+    let b = Subagent { id: "Beta".into(), status: SubStatus::Pending, ..Default::default() };
+    l.apply(Event::Subagents { call: "t".into(), spawned: true, agents: vec![a.clone(), b] });
+    l.apply(Event::Text("Waiting on them.".into()));
+    // a poll with only timing for Beta, then a later report with newer tools for Alpha
+    l.apply(Event::Subagents { call: "w".into(), spawned: false, agents: vec![Subagent { id: "Beta".into(), status: SubStatus::Running, duration_ms: 6400, ..Default::default() }] });
+    let a2 = Subagent { status: SubStatus::Done, tools: vec![tool("read", 1), tool("edit", 2)], output: vec!["one".into(), "two".into()], tool_count: 2, cost: 0.02, duration_ms: 72_000, current: None, ..a };
+    l.apply(Event::Subagents { call: "t".into(), spawned: true, agents: vec![a2] });
+
+    assert_eq!(l.blocks.len(), 4, "one card, not one per report: {:?}", l.blocks);
+    let Block::Agents { rows } = &l.blocks[1] else { panic!("{:?}", l.blocks[1]) };
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].id.as_str(), rows[0].kind.as_str(), rows[0].status), ("Alpha", "scout · model-x", AgentStatus::Done));
+    assert_eq!(rows[0].activity, "two");
+    assert_eq!(rows[0].stats, "2 tools · $0.02 · 1m 12s");
+    assert_eq!((rows[1].status, rows[1].stats.as_str()), (AgentStatus::Running, "6.4s"));
+    assert_eq!(l.blocks[2], Block::Text("Waiting on them.".into()));
+    let alpha = &l.subagents[0];
+    assert_eq!(alpha.tools.iter().map(|t| t.tool.as_str()).collect::<Vec<_>>(), ["read", "edit"], "history accumulates");
+    assert_eq!(alpha.output, ["one", "two"]);
+    assert_eq!(alpha.task, "Map", "empty fields don't wipe what we know");
+    assert_eq!(l.running_subagents(), 1);
+}
+
+#[test]
+fn acp_plan_usage_and_tool_labels() {
+    use super::acp::tool_label_for_test as label;
+    use serde_json::json;
+    assert_eq!(label(Some("read"), "read: package.json", &json!({"path": "package.json"})), "Read package.json");
+    assert_eq!(label(Some("write"), "local://scratch.ts", &json!({"path": "local://scratch.ts", "content": "x"})), "Write scratch.ts");
+    assert_eq!(label(Some("edit"), "edit", &json!({"input": "[local://scratch.ts#5EA9]\nPUT 5"})), "Edit scratch.ts");
+    assert_eq!(label(Some("grep"), "grep: src", &json!({"pattern": "listen\\(", "path": "src"})), "Grep `listen\\(` in src");
+    assert_eq!(label(Some("eval"), "[py] probe\nimport sys", &json!({"language": "py", "title": "probe", "code": "import sys"})), "Run Python: probe");
+    assert_eq!(label(Some("web_search"), "web_search: q", &json!({"query": "elysia docs"})), "Search the web: elysia docs");
+    assert_eq!(label(Some("bash"), "$ ls", &json!({"command": "ls -la\npwd"})), "$ ls -la");
+    assert_eq!(label(None, "Write hello.txt\nmore", &json!({})), "Write hello.txt");
+
+    use super::feed::Live;
+    use crate::data::{AgentStatus, Block};
+    let mut l = Live::new(0, vec![]);
+    l.thinking(true);
+    l.apply(Event::Plan(vec![("read".into(), "in_progress".into()), ("edit".into(), "pending".into())]));
+    l.apply(Event::Text("Reading.".into()));
+    l.apply(Event::Plan(vec![("read".into(), "completed".into()), ("edit".into(), "in_progress".into())]));
+    assert_eq!(l.blocks[0], Block::Plan { items: vec![("read".into(), AgentStatus::Done), ("edit".into(), AgentStatus::Running)] }, "updated in place");
+    l.apply(Event::Usage { used: 39195, size: 1_000_000, cost: Some(0.46) });
+    assert_eq!(l.usage, Some((39195, 1_000_000, Some(0.46))));
+    l.apply(Event::TurnEnd { reason: "end_turn".into() });
+    l.apply(Event::Plan(vec![("next".into(), "pending".into())]));
+    assert!(matches!(l.blocks[2], Block::Plan { .. }) && l.blocks.len() == 4, "a new turn gets its own plan card: {:?}", l.blocks);
+}
+
+#[test]
+fn feed_folds_reasoning_and_tools_into_one_work_row() {
+    use super::feed::Live;
+    use crate::data::{busy, Block};
+    let mut l = Live::new(0, vec![Block::User { text: "go".into(), steer: false }]);
+    l.thinking(true);
+    l.apply(Event::Thought("**Planning** the ".into()));
+    l.apply(Event::Thought("change".into()));
+    l.apply(Event::ToolStart { id: "a".into(), title: "Read a.rs".into(), kind: "read".into() });
+    l.apply(Event::ToolStart { id: "b".into(), title: "$ ls".into(), kind: "bash".into() });
+    l.apply(Event::Thought("Now edit.".into()));
+    l.thinking(true);
+    assert!(busy(&l.blocks), "an open work row means busy");
+    assert_eq!(l.blocks.len(), 2, "one row, no separate Thinking: {:?}", l.blocks);
+    let Block::Work { steps, open: true, .. } = &l.blocks[1] else { panic!("{:?}", l.blocks[1]) };
+    assert_eq!(steps.len(), 4);
+    assert!(steps[0].thought && steps[0].body == "**Planning** the change");
+    assert!(steps[1].running && steps[2].running && steps[3].thought);
+    l.apply(Event::Text("Done.".into()));
+    let Block::Work { steps, open: false, .. } = &l.blocks[1] else { panic!("{:?}", l.blocks[1]) };
+    assert!(steps.iter().all(|s| !s.running), "closing a row stops its spinners");
+    assert_eq!(l.blocks[2], Block::Text("Done.".into()));
 }

@@ -96,7 +96,7 @@ impl TakoApp {
     fn sync_live(&mut self, id: usize) {
         let Some(l) = self.chat.live.get(&id) else { return };
         let (tab, blocks) = (l.tab, l.blocks.clone());
-        let running = blocks.last() == Some(&Block::Thinking);
+        let running = crate::data::busy(&blocks);
         self.chat.set_transcript((id, tab), blocks);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
             t.running = running;
@@ -669,6 +669,13 @@ impl TakoApp {
                 Block::Text(s) => format!("text: {s}"),
                 Block::Tool { label, body, running, .. } => format!("tool{}: {label} | {}", if *running { " (running)" } else { "" }, body.lines().last().unwrap_or("")),
                 Block::Thinking => "thinking…".into(),
+                Block::Work { steps, open, .. } => format!(
+                    "work{}: {}",
+                    if *open { " (open)" } else { "" },
+                    steps.iter().map(|s| format!("{}{}{}", if s.running { "…" } else { "" }, s.label, if s.error { " ✗" } else { "" })).collect::<Vec<_>>().join(" ; ")
+                ),
+                Block::Plan { items } => format!("plan: {}", items.iter().map(|(t, s)| format!("[{s:?}] {t}")).collect::<Vec<_>>().join(" ; ")),
+                Block::Agents { rows } => format!("agents: {}", rows.iter().map(|r| format!("{} {:?} {} | {}", r.id, r.status, r.stats, r.activity)).collect::<Vec<_>>().join(" ; ")),
                 Block::Ask { title, answer, .. } => format!("ask: {title} → {answer:?}"),
             };
             eprintln!("  {}", line.replace('\n', " ⏎ ").chars().take(200).collect::<String>());

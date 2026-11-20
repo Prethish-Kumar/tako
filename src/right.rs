@@ -2,6 +2,7 @@
 //! Three views picked from the top bar — Source control, Files, Actions —
 //! ported from the mock's "right panel" CSS and renderPanel / rpBar scripts.
 use crate::{
+    agent_ui::GitOp,
     app::TakoApp,
     chat::TabKind,
     data::{self, Change, PrState},
@@ -122,6 +123,8 @@ pub struct RightState {
     /// file whose row was last opened (highlighted while the Changes tab is active)
     pub open_file: Option<&'static str>,
     pub viewed: HashSet<&'static str>,
+    /// Real git state of real chats' worktrees, by thread id.
+    pub real: HashMap<usize, crate::agent_ui::RealGit>,
 }
 
 impl RightState {
@@ -156,6 +159,7 @@ impl RightState {
             actions: HashMap::new(),
             open_file: None,
             viewed: HashSet::new(),
+            real: HashMap::new(),
         }
     }
 }
@@ -240,11 +244,17 @@ impl TakoApp {
     }
 
     fn live_changes(&self) -> Vec<Change> {
+        if let Some(real) = self.real_changes() {
+            return real;
+        }
         let done = self.right.scm.get(&self.wt_id()).map(|s| s.done.clone()).unwrap_or_default();
         data::changes().into_iter().filter(|c| !done.contains(c.path)).collect()
     }
 
     fn stage_all(&mut self, cx: &mut Context<Self>) {
+        if self.real_op(GitOp::StageAll, cx) {
+            return;
+        }
         let live: Vec<&'static str> = self.live_changes().iter().map(|c| c.path).collect();
         let st = self.scm_mut();
         st.staged.extend(live);
@@ -253,6 +263,14 @@ impl TakoApp {
 
     /// Typewriter-fill the commit message (the mock's generate()).
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.thread().is_real() {
+            if let Some(m) = self.real_commit_message() {
+                self.scm_mut().msg = m.clone();
+                self.right.msg.update(cx, |s, cx| s.set_value(m, window, cx));
+                cx.notify();
+            }
+            return;
+        }
         let live = self.live_changes();
         let st = self.scm_mut();
         let has_md = live.iter().filter(|f| st.staged.is_empty() || st.staged.contains(f.path)).any(|f| f.path.ends_with(".md"));
@@ -298,6 +316,23 @@ impl TakoApp {
             return;
         }
         let n = st.staged.len();
+        let mode = st.mode.unwrap_or(Mode::Commit);
+        let message = st.msg.clone();
+        if self.thread().is_real() {
+            self.real_op(GitOp::Commit { message, then: mode }, cx);
+            let st = self.scm_mut();
+            st.msg.clear();
+            st.flash = Some((Instant::now(), n));
+            self.right.msg.update(cx, |s, cx| s.set_value("", window, cx));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(1600)).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let st = self.scm_mut();
         let staged: Vec<_> = st.staged.drain().collect();
         st.done.extend(staged);
         st.msg.clear();
@@ -423,7 +458,9 @@ impl TakoApp {
     // ---------------------------------------------------------------- SCM
     fn render_scm(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.t();
+        self.maybe_refresh_git(cx);
         let th = self.thread().clone();
+        let real = th.is_real();
         let live = self.live_changes();
         let (a_sum, d_sum): (u32, u32) = live.iter().fold((0, 0), |(a, d), f| (a + f.add, d + f.del));
         let diff_active = self.diff_tab_active();
@@ -517,6 +554,9 @@ impl TakoApp {
                             .child(icon("pr", 14., pr_icon_c))
                             .child(pr_label)
                             .children(dot)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.real_op(GitOp::CreatePr, cx);
+                            }))
                             .tooltip(tip(match checks {
                                 Some("bad") => "Pull request · 1 check failing",
                                 Some("run") => "Pull request · Checks running",
@@ -560,10 +600,10 @@ impl TakoApp {
                     .min_w_0()
                     .pr(px(4.))
                     .child(div().w(px(14.)).flex().justify_center().text_color(t.text_3).child("→"))
-                    .child(div().font_family(MONO).text_size(px(12.5)).text_color(t.text_2).underline().text_decoration_color(t.border).child("origin/main"))
+                    .child(div().font_family(MONO).text_size(px(12.5)).text_color(t.text_2).underline().text_decoration_color(t.border).child(if real { format!("origin/{}", th.branch) } else { "origin/main".to_string() }))
                     .child(div().flex_1())
                     .when(ahead > 0, |d| d.child(div().font_family(MONO).text_size(px(12.)).text_color(t.accent).child(format!("↑{ahead}"))))
-                    .child(div().font_family(MONO).text_size(px(12.)).text_color(t.text_3).child("↓248")),
+                    .when(!real, |d| d.child(div().font_family(MONO).text_size(px(12.)).text_color(t.text_3).child("↓248"))),
             );
 
         // commit box
@@ -736,17 +776,23 @@ impl TakoApp {
                 .child(small(format!("open-{path}"), "file", "Open file").on_click(cx.listener(move |this, _, _, cx| this.open_diff(Some(path), cx))))
                 .when(is_staged, |d| {
                     d.child(small(format!("unstage-{path}"), "minus", "Unstage").on_click(cx.listener(move |this, _, _, cx| {
-                        this.scm_mut().staged.remove(path);
+                        if !this.real_op(GitOp::Unstage(vec![path]), cx) {
+                            this.scm_mut().staged.remove(path);
+                        }
                         cx.notify();
                     })))
                 })
                 .when(!is_staged, |d| {
                     d.child(small(format!("discard-{path}"), "undo", "Discard changes").on_click(cx.listener(move |this, _, _, cx| {
-                        this.scm_mut().done.insert(path);
+                        if !this.real_op(GitOp::Discard(vec![path]), cx) {
+                            this.scm_mut().done.insert(path);
+                        }
                         cx.notify();
                     })))
                     .child(small(format!("stage-{path}"), "plus", "Stage").on_click(cx.listener(move |this, _, _, cx| {
-                        this.scm_mut().staged.insert(path);
+                        if !this.real_op(GitOp::Stage(vec![path]), cx) {
+                            this.scm_mut().staged.insert(path);
+                        }
                         cx.notify();
                     })))
                 });
@@ -830,7 +876,9 @@ impl TakoApp {
                 &staged,
                 fold_s,
                 div().flex().items_center().child(sh_ib("unstage-all", "minus", "Unstage all").on_click(cx.listener(|this, _, _, cx| {
-                    this.scm_mut().staged.clear();
+                    if !this.real_op(GitOp::UnstageAll, cx) {
+                        this.scm_mut().staged.clear();
+                    }
                     cx.notify();
                 }))),
             )
@@ -846,11 +894,10 @@ impl TakoApp {
                 .child(sh_ib("discard-all", "undo", "Discard all").on_click(cx.listener(|this, _, _, cx| {
                     // (the mock asks confirm() first)
                     let live: Vec<&'static str> = this.live_changes().iter().map(|c| c.path).collect();
-                    let st = this.scm_mut();
-                    for p in live {
-                        if !st.staged.contains(p) {
-                            st.done.insert(p);
-                        }
+                    let unstaged: Vec<&'static str> = live.into_iter().filter(|p| !this.scm_mut().staged.contains(p)).collect();
+                    if !this.real_op(GitOp::Discard(unstaged.clone()), cx) {
+                        let st = this.scm_mut();
+                        st.done.extend(unstaged);
                     }
                     cx.notify();
                 })))

@@ -20,11 +20,17 @@ pub struct Thread {
     pub unread: bool,
     /// minutes ago (for the "5m / 1h / 2d" stamp)
     pub ago_min: u32,
+    /// The chat's real git worktree on disk. `None` for the built-in demo chats.
+    pub path: Option<String>,
 }
 
 impl Thread {
     pub fn wt(&self) -> &str {
         self.branch.rsplit('/').next().unwrap_or(&self.branch)
+    }
+    /// Backed by a real worktree (and agent), not demo data.
+    pub fn is_real(&self) -> bool {
+        self.path.is_some()
     }
 }
 
@@ -39,7 +45,7 @@ pub fn ago(min: u32) -> String {
 }
 
 fn t(id: usize, title: &str, repo: &str, pr: u32, st: PrState, branch: &str, ago_min: u32) -> Thread {
-    Thread { id, title: title.into(), repo: repo.into(), pr, pr_state: st, branch: branch.into(), running: false, unread: false, ago_min }
+    Thread { id, title: title.into(), repo: repo.into(), pr, pr_state: st, branch: branch.into(), running: false, unread: false, ago_min, path: None }
 }
 
 pub fn threads() -> Vec<Thread> {
@@ -68,13 +74,15 @@ pub struct Project {
     pub name: &'static str,
     pub icon: &'static str,
     pub label: Option<&'static str>,
+    /// The repository root on disk. `None` for the built-in demo projects.
+    pub path: Option<String>,
 }
 
 pub fn projects() -> Vec<Project> {
     vec![
-        Project { id: "tako", name: "tako", icon: "octo", label: Some("work") },
-        Project { id: "api", name: "api", icon: "robot", label: Some("work") },
-        Project { id: "web", name: "web", icon: "planet", label: Some("oss") },
+        Project { id: "tako", name: "tako", icon: "octo", label: Some("work"), path: None },
+        Project { id: "api", name: "api", icon: "robot", label: Some("work"), path: None },
+        Project { id: "web", name: "web", icon: "planet", label: Some("oss"), path: None },
     ]
 }
 
@@ -97,6 +105,9 @@ pub enum Block {
     Text(String),
     Tool { label: String, body: String, running: bool, icon: &'static str },
     Thinking,
+    /// The agent asks for approval. `options` are (option id, label, allows);
+    /// `answer` is the chosen label once answered.
+    Ask { request: u64, title: String, detail: Option<String>, options: Vec<(String, String, bool)>, answer: Option<String> },
 }
 
 pub fn transcript(th: &Thread) -> Vec<Block> {

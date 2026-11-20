@@ -1,0 +1,627 @@
+//! Glue between the agent core (`crate::agent`, UI-free) and the app:
+//!
+//! - real chats: a prompt from Home on a real project creates a worktree, starts the agent in
+//!   it, and streams the agent's events into the feed;
+//! - the source-control panel for real chats (git status / stage / commit / push / PR);
+//! - adding projects from disk (open a folder, clone, or `git init`).
+//!
+//! Demo projects and chats (no path on disk) keep their scripted behaviour.
+
+use crate::{
+    agent::{
+        env, git,
+        feed::{Live, Signal},
+        harness::{self, Access, SessionConfig},
+        workspace,
+    },
+    app::{TakoApp, View},
+    chat::Setup,
+    data::{Block, Change, PrState, Project, Thread},
+    right::Mode,
+    ui::Tween,
+};
+use gpui_kit::*;
+// gpui_kit exports anyhow's one-parameter `Result`; these are plain two-parameter ones.
+use std::result::Result;
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, TryRecvError},
+    },
+    time::{Duration, Instant},
+};
+
+/// Paths and status letters as `&'static str`, which the source-control panel keys on.
+/// Interned, so refreshing the same files doesn't keep allocating.
+fn intern(s: &str) -> &'static str {
+    static SET: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut set = SET.get_or_init(Default::default).lock().unwrap();
+    if let Some(v) = set.get(s) {
+        return *v;
+    }
+    let v: &'static str = Box::leak(s.to_string().into_boxed_str());
+    set.insert(v);
+    v
+}
+
+/// Git state of a real chat's worktree, for the right panel.
+pub struct RealGit {
+    pub changes: Vec<Change>,
+    pub pr_url: Option<String>,
+    pub at: Instant,
+    pub loading: bool,
+}
+
+/// A git action from the right panel.
+pub enum GitOp {
+    Stage(Vec<&'static str>),
+    Unstage(Vec<&'static str>),
+    Discard(Vec<&'static str>),
+    StageAll,
+    UnstageAll,
+    Commit { message: String, then: Mode },
+    CreatePr,
+}
+
+/// Where a new project comes from.
+pub enum ProjectSource {
+    /// A repository already on disk.
+    Folder(String),
+    /// A URL or `owner/repo`, cloned into ~/code.
+    Clone(String),
+    /// A new, empty repository at ~/code/<name>.
+    New(String),
+}
+
+enum SetupMsg {
+    Step(workspace::Step),
+    Done(Result<workspace::Worktree, String>),
+}
+
+impl TakoApp {
+    /// The worktree folder of a real chat (`None` for demo chats and while it's being created).
+    pub fn wt_path(&self, id: usize) -> Option<PathBuf> {
+        self.threads.iter().find(|t| t.id == id).and_then(|t| t.path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+
+    fn session_config(&self, cwd: PathBuf) -> SessionConfig {
+        SessionConfig { cwd, model: Some(self.ctx.model.to_string()), effort: Some(self.ctx.effort.to_string()), access: Access::from_id(self.ctx.access) }
+    }
+
+    /// Mirror a live chat's transcript into the feed and its running state into the sidebar.
+    fn sync_live(&mut self, id: usize) {
+        let Some(l) = self.chat.live.get(&id) else { return };
+        let (tab, blocks) = (l.tab, l.blocks.clone());
+        let running = blocks.last() == Some(&Block::Thinking);
+        self.chat.set_transcript((id, tab), blocks);
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+            t.running = running;
+        }
+    }
+
+    /// A prompt from Home on a real project: new chat → new worktree → agent.
+    pub fn start_real_chat(&mut self, repo_root: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let project = self.ctx.project.clone();
+        let id = self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        self.threads.insert(
+            0,
+            Thread {
+                id,
+                title: text.chars().take(40).collect(),
+                repo: project.clone(),
+                pr: 0,
+                pr_state: PrState::Draft,
+                branch: format!("{}/{}", workspace::slug(&project, 24), workspace::slug(&text, 32)),
+                running: true,
+                unread: false,
+                ago_min: 0,
+                // "" = real, worktree on its way
+                path: Some(String::new()),
+            },
+        );
+        let blocks = vec![Block::User { text: text.clone(), steer: false }, Block::Thinking];
+        let mut live = Live::new(0, vec![]);
+        live.pending.push(text.clone());
+        self.chat.live.insert(id, live);
+        self.chat.setup.insert(id, Setup { start: Instant::now(), label: Some("Creating worktree".into()), done: None });
+        self.chat.set_transcript((id, 0), vec![]);
+        self.active = id;
+        self.view = View::Chats;
+        let threads = self.threads.clone();
+        self.chat.load(&threads, id);
+        if let Some(l) = self.chat.live.get_mut(&id) {
+            l.blocks = blocks;
+        }
+        self.sync_live(id);
+
+        let (tx, rx) = mpsc::channel::<SetupMsg>();
+        std::thread::spawn(move || {
+            let res = workspace::open_repo(Path::new(&repo_root)).and_then(|repo| {
+                workspace::create_worktree(&repo, &project, &text, |s| {
+                    let _ = tx.send(SetupMsg::Step(s));
+                })
+            });
+            let _ = tx.send(SetupMsg::Done(res));
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let mut msgs = vec![];
+                let mut gone = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(m) => msgs.push(m),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            gone = true;
+                            break;
+                        }
+                    }
+                }
+                if msgs.is_empty() && !gone {
+                    continue;
+                }
+                let finished = this
+                    .update(cx, |this, cx| {
+                        let mut finished = false;
+                        for m in msgs {
+                            finished |= this.on_setup(id, m, cx);
+                        }
+                        if gone && !finished {
+                            finished = this.on_setup(id, SetupMsg::Done(Err("worktree setup stopped unexpectedly".into())), cx);
+                        }
+                        cx.notify();
+                        finished
+                    })
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Progress from the worktree thread. Returns true once setup is over.
+    fn on_setup(&mut self, id: usize, msg: SetupMsg, cx: &mut Context<Self>) -> bool {
+        match msg {
+            SetupMsg::Step(step) => {
+                let agent = harness::first_available().map(|h| h.name()).unwrap_or("agent");
+                if let Some(s) = self.chat.setup.get_mut(&id) {
+                    s.label = Some(match step {
+                        workspace::Step::CreatingWorktree => "Creating worktree".into(),
+                        workspace::Step::CloningCache(dir) => format!("Cloning {dir} (copy-on-write)"),
+                        workspace::Step::Ready => format!("Starting {agent}"),
+                    });
+                }
+                false
+            }
+            SetupMsg::Done(Ok(wt)) => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+                    t.path = Some(wt.path.display().to_string());
+                    t.branch = wt.branch.clone();
+                }
+                if let Some(s) = self.chat.setup.get_mut(&id) {
+                    s.done = Some(Instant::now());
+                }
+                self.start_session(id, cx);
+                self.refresh_git(id, cx);
+                true
+            }
+            SetupMsg::Done(Err(e)) => {
+                self.chat.setup.remove(&id);
+                if let Some(l) = self.chat.live.get_mut(&id) {
+                    l.pending.clear();
+                    l.thinking(false);
+                    l.note(&format!("Couldn't create the worktree: {e}"));
+                }
+                self.sync_live(id);
+                true
+            }
+        }
+    }
+
+    /// Start the agent in a real chat's worktree and send whatever was typed meanwhile.
+    fn start_session(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(cwd) = self.wt_path(id) else { return };
+        let cfg = self.session_config(cwd);
+        let tab = self.chat.on_screen().1;
+        let Some(l) = self.chat.live.get_mut(&id) else { return };
+        match harness::first_available() {
+            None => {
+                l.pending.clear();
+                l.thinking(false);
+                let hint = harness::registry().first().map(|h| h.install_hint()).unwrap_or("");
+                l.note(&format!("No coding agent found. {hint}"));
+            }
+            Some(h) => match h.start(&cfg) {
+                Ok(mut s) => {
+                    for p in l.pending.drain(..) {
+                        s.prompt(&p);
+                    }
+                    l.agent = h.name().to_string();
+                    l.session = Some(s);
+                    l.thinking(true);
+                    if l.blocks.len() <= 1 {
+                        l.tab = tab;
+                    }
+                }
+                Err(e) => {
+                    l.pending.clear();
+                    l.thinking(false);
+                    l.note(&e);
+                }
+            },
+        }
+        self.sync_live(id);
+        self.ensure_pump(id, cx);
+    }
+
+    fn ensure_pump(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(l) = self.chat.live.get_mut(&id) else { return };
+        if l.pumping || l.session.is_none() {
+            return;
+        }
+        l.pumping = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
+                let keep = this.update(cx, |this, cx| this.pump_agent(id, cx)).unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Apply the agent's new events to its chat. Returns false when there's nothing left to pump.
+    fn pump_agent(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let Some(l) = self.chat.live.get_mut(&id) else { return false };
+        if l.session.is_none() {
+            l.pumping = false;
+            return false;
+        }
+        let (events, busy) = match l.session.as_mut() {
+            Some(s) => (s.poll(), s.busy()),
+            None => (vec![], false),
+        };
+        if events.is_empty() {
+            return true;
+        }
+        let (mut ended, mut exited) = (false, false);
+        for ev in events {
+            match l.apply(ev) {
+                Signal::TurnEnd => ended = true,
+                Signal::Exited => exited = true,
+                Signal::None => {}
+            }
+        }
+        if exited {
+            l.session = None;
+            l.pumping = false;
+            l.thinking(false);
+        } else {
+            l.thinking(busy);
+        }
+        self.sync_live(id);
+        let on_screen = self.view == View::Chats && self.chat.on_screen().0 == id;
+        if ended && !on_screen {
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+                t.unread = true;
+            }
+        }
+        if ended || exited {
+            self.refresh_git(id, cx);
+        }
+        cx.notify();
+        !exited
+    }
+
+    /// A message typed into a real chat.
+    pub fn send_real(&mut self, id: usize, text: String, cx: &mut Context<Self>) {
+        let tab = self.chat.on_screen().1;
+        if !self.chat.live.contains_key(&id) {
+            // first message since launch: carry on from what's on screen
+            let shown = self.chat.shown_blocks();
+            self.chat.live.insert(id, Live::new(tab, shown));
+        }
+        let has_path = self.wt_path(id).is_some();
+        let setting_up = self.chat.setup.get(&id).is_some_and(|s| s.done.is_none());
+        let Some(l) = self.chat.live.get_mut(&id) else { return };
+        let busy = l.session.as_ref().is_some_and(|s| s.busy());
+        l.text_open = false;
+        l.insert(Block::User { text: text.clone(), steer: busy });
+        match l.session.as_mut() {
+            Some(s) => {
+                s.prompt(&text);
+                l.thinking(true);
+            }
+            None if setting_up => {
+                l.pending.push(text);
+                l.thinking(true);
+            }
+            None if has_path => {
+                l.pending.push(text);
+                self.start_session(id, cx);
+            }
+            None => l.note("This chat has no worktree, so there's nothing for an agent to work in. Start a new chat from Home."),
+        }
+        self.sync_live(id);
+        cx.notify();
+    }
+
+    /// Stop button on a real chat. Returns false for demo chats.
+    pub fn cancel_real(&mut self, id: usize, cx: &mut Context<Self>) -> bool {
+        let Some(l) = self.chat.live.get_mut(&id) else { return false };
+        if let Some(s) = l.session.as_mut() {
+            s.cancel(); // the agent answers with TurnEnd { cancelled }
+        } else {
+            l.pending.clear();
+            l.thinking(false);
+            l.note("Stopped.");
+            self.sync_live(id);
+        }
+        cx.notify();
+        true
+    }
+
+    /// A button on a permission card.
+    pub fn answer_ask(&mut self, request: u64, option: &str, label: &str, cx: &mut Context<Self>) {
+        let id = self.active;
+        let Some(l) = self.chat.live.get_mut(&id) else { return };
+        if let Some(s) = l.session.as_mut() {
+            s.answer(request, Some(option));
+        }
+        for b in l.blocks.iter_mut() {
+            if let Block::Ask { request: r, answer, .. } = b {
+                if *r == request && answer.is_none() {
+                    *answer = Some(label.to_string());
+                }
+            }
+        }
+        self.sync_live(id);
+        cx.notify();
+    }
+
+    // ── source control ──────────────────────────────────────────────────────────────────
+
+    /// Re-read git status, ahead count and the PR for a real chat (in the background).
+    pub fn refresh_git(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(dir) = self.wt_path(id) else { return };
+        let entry = self.right.real.entry(id).or_insert_with(|| RealGit { changes: vec![], pr_url: None, at: Instant::now(), loading: false });
+        if entry.loading {
+            return;
+        }
+        entry.loading = true;
+        cx.spawn(async move |this, cx| {
+            let (status, ahead, pr) = cx
+                .background_executor()
+                .spawn(async move {
+                    let status = git::status(&dir);
+                    let ahead = git::ahead(&dir);
+                    let pr = if git::gh_available() { git::pr_view(&dir).ok().flatten() } else { None };
+                    (status, ahead, pr)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.apply_git(id, status, ahead, pr);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn apply_git(&mut self, id: usize, status: Result<Vec<git::FileChange>, String>, ahead: u32, pr: Option<git::Pr>) {
+        let files = status.unwrap_or_default();
+        let changes: Vec<Change> = files
+            .iter()
+            .map(|f| Change { path: intern(&f.path), add: f.add, del: f.del, st: match f.status { 'A' => "A", 'D' => "D", _ => "M" } })
+            .collect();
+        let staged: HashSet<&'static str> = files.iter().filter(|f| f.staged).map(|f| intern(&f.path)).collect();
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
+            match &pr {
+                Some(p) => {
+                    t.pr = p.number;
+                    t.pr_state = match p.state.as_str() {
+                        "MERGED" => PrState::Merged,
+                        "CLOSED" => PrState::Closed,
+                        _ => PrState::Open,
+                    };
+                }
+                // "Draft" is what the panel shows as "Create PR"
+                None => t.pr_state = PrState::Draft,
+            }
+        }
+        let st = self.right.scm.entry(id).or_default();
+        st.staged = staged;
+        st.done.clear();
+        st.ahead = ahead;
+        self.right.real.insert(id, RealGit { changes, pr_url: pr.map(|p| p.url), at: Instant::now(), loading: false });
+    }
+
+    /// Called while the right panel shows a real chat: re-reads git every few seconds so edits
+    /// made by the agent (or anyone else) show up.
+    pub fn maybe_refresh_git(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        if self.wt_path(id).is_none() {
+            return;
+        }
+        let stale = self.right.real.get(&id).is_none_or(|r| !r.loading && r.at.elapsed() > Duration::from_secs(4));
+        if stale {
+            self.refresh_git(id, cx);
+        }
+    }
+
+    /// The changed files of the active real chat (minus ones being discarded).
+    pub fn real_changes(&self) -> Option<Vec<Change>> {
+        let id = self.active;
+        self.wt_path(id)?;
+        let done = self.right.scm.get(&id).map(|s| s.done.clone()).unwrap_or_default();
+        Some(self.right.real.get(&id).map(|r| r.changes.iter().filter(|c| !done.contains(c.path)).cloned().collect()).unwrap_or_default())
+    }
+
+    /// Run a git action for the active real chat. Returns false for demo chats, which keep their
+    /// scripted behaviour.
+    pub fn real_op(&mut self, op: GitOp, cx: &mut Context<Self>) -> bool {
+        let id = self.active;
+        let Some(dir) = self.wt_path(id) else { return false };
+        // optimistic: show the result right away; the refresh afterwards corrects it
+        let all: Vec<&'static str> = self.right.real.get(&id).map(|r| r.changes.iter().map(|c| c.path).collect()).unwrap_or_default();
+        {
+            let st = self.right.scm.entry(id).or_default();
+            match &op {
+                GitOp::Stage(ps) => st.staged.extend(ps.iter().copied()),
+                GitOp::Unstage(ps) => ps.iter().for_each(|p| {
+                    st.staged.remove(p);
+                }),
+                GitOp::StageAll => st.staged.extend(all.iter().copied()),
+                GitOp::UnstageAll => st.staged.clear(),
+                GitOp::Discard(ps) => st.done.extend(ps.iter().copied()),
+                GitOp::Commit { .. } | GitOp::CreatePr => {}
+            }
+        }
+        if let (GitOp::Discard(ps), Some(r)) = (&op, self.right.real.get_mut(&id)) {
+            r.changes.retain(|c| !ps.contains(&c.path));
+        }
+        let pr_url = self.right.real.get(&id).and_then(|r| r.pr_url.clone());
+        if let GitOp::CreatePr = op {
+            if let Some(url) = pr_url {
+                cx.open_url(&url);
+                return true;
+            }
+            self.toast("Pushing and opening a pull request…", cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let res: Result<Option<String>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let paths = |ps: &[&str]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+                    match op {
+                        GitOp::Stage(ps) => git::stage(&dir, &ps).map(|_| None),
+                        GitOp::Unstage(ps) => git::unstage(&dir, &ps).map(|_| None),
+                        GitOp::Discard(ps) => paths(&ps).iter().try_for_each(|p| git::discard(&dir, p)).map(|_| None),
+                        GitOp::StageAll => git::stage_all(&dir).map(|_| None),
+                        GitOp::UnstageAll => git::unstage_all(&dir).map(|_| None),
+                        GitOp::Commit { message, then } => {
+                            let sha = git::commit(&dir, &message)?;
+                            match then {
+                                Mode::Commit => Ok(Some(format!("Committed {sha}"))),
+                                Mode::Push => git::push(&dir).map(|_| Some(format!("Committed {sha} and pushed"))),
+                                Mode::Pr => git::pr_create(&dir, false).map(|pr| Some(format!("Opened pull request #{}", pr.number))),
+                            }
+                        }
+                        GitOp::CreatePr => git::pr_create(&dir, false).map(|pr| Some(format!("Opened pull request #{}", pr.number))),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(Some(msg)) => this.toast(msg, cx),
+                    Ok(None) => {}
+                    Err(e) => this.toast(e, cx),
+                }
+                if let Some(r) = this.right.real.get_mut(&id) {
+                    r.loading = false;
+                }
+                this.refresh_git(id, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// A first-draft commit message for a real chat's staged files.
+    pub fn real_commit_message(&self) -> Option<String> {
+        let id = self.active;
+        self.wt_path(id)?;
+        let st = self.right.scm.get(&id)?;
+        let mut files: Vec<&str> = st.staged.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+        files.sort();
+        Some(match files.len() {
+            0 => return None,
+            1 => format!("Update {}", files[0]),
+            2 => format!("Update {} and {}", files[0], files[1]),
+            n => format!("Update {}, {} and {} more", files[0], files[1], n - 2),
+        })
+    }
+
+    // ── projects ────────────────────────────────────────────────────────────────────────
+
+    /// Add a real project (opening, cloning or creating its repository in the background).
+    pub fn add_real_project(&mut self, name: String, icon: &'static str, label: Option<&'static str>, src: ProjectSource, cx: &mut Context<Self>) {
+        match &src {
+            ProjectSource::Folder(_) => {}
+            ProjectSource::Clone(u) => self.toast(format!("Cloning {}…", u.trim()), cx),
+            ProjectSource::New(n) => self.toast(format!("Creating ~/code/{n}…"), cx),
+        }
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match src {
+                        ProjectSource::Folder(p) => workspace::open_repo(&env::expand_tilde(&p)),
+                        ProjectSource::Clone(u) => workspace::clone_repo(&u),
+                        ProjectSource::New(n) => workspace::init_repo(&workspace::code_dir().join(n)),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| match res {
+                Ok(repo) => this.insert_project(name, icon, label, repo, cx),
+                Err(e) => this.toast(e, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn insert_project(&mut self, name: String, icon: &'static str, label: Option<&'static str>, repo: workspace::Repo, cx: &mut Context<Self>) {
+        let root = repo.root.display().to_string();
+        if let Some(p) = self.projects.iter().find(|p| p.path.as_deref() == Some(root.as_str())) {
+            let (id, n) = (p.id.to_string(), p.name);
+            self.ctx.project = id;
+            self.toast(format!("{n} is already a project"), cx);
+            return;
+        }
+        let mut id = name.clone();
+        let mut i = 2;
+        while self.projects.iter().any(|p| p.id == id) {
+            id = format!("{name}-{i}");
+            i += 1;
+        }
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        self.projects.insert(0, Project { id: leak(id.clone()), name: leak(name.clone()), icon, label, path: Some(root) });
+        self.sidebar.collapsed.remove(&id);
+        self.sidebar.flash = Some((id.clone(), Tween::new(1600.)));
+        self.ctx.project = id;
+        self.ctx.branch = repo.default_branch;
+        self.toast(format!("Added {name} · {}", env::tildify(&repo.root)), cx);
+        cx.notify();
+    }
+
+    /// The native folder picker, for the "Open a folder" field.
+    pub fn pick_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Add project".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(p) = paths.into_iter().next() else { return };
+            let shown = env::tildify(&p);
+            this.update_in(cx, |this, window, cx| {
+                if let Some(n) = &this.sidebar.np {
+                    n.path.update(cx, |s, cx| s.set_value(shown, window, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}

@@ -1,0 +1,198 @@
+//! The harness interface: what tako needs from any coding agent, independent of how the
+//! agent is driven.
+//!
+//! A `Harness` describes an installable agent (omp, Claude Code, Codex, …) and starts
+//! `AgentSession`s in a working directory. A session takes prompts and produces a stream of
+//! `Event`s; the chat feed is built purely from those events, so the UI never knows which
+//! agent or protocol is behind a chat.
+//!
+//! Adding an agent that speaks ACP is one `AcpHarness` entry in `registry()`. An agent with its
+//! own protocol implements `Harness` + `AgentSession` itself and maps its frames onto `Event`.
+
+use super::{acp::AcpHarness, env};
+use std::path::PathBuf;
+
+/// How much the agent may do without asking (the composer's access chip).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Edit files and run commands without asking.
+    Full,
+    /// Every edit and command is surfaced as an `Event::Permission` for the user to answer.
+    Ask,
+    /// Reads only; anything that would change the workspace is refused automatically.
+    ReadOnly,
+}
+
+impl Access {
+    /// From the composer chip ids in `ctx::ACCESS` ("full" / "ask" / "read").
+    pub fn from_id(id: &str) -> Access {
+        match id {
+            "ask" => Access::Ask,
+            "read" => Access::ReadOnly,
+            _ => Access::Full,
+        }
+    }
+}
+
+/// Everything a harness needs to start a session.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    /// Absolute path the agent works in (the chat's worktree).
+    pub cwd: PathBuf,
+    /// The composer's model name ("Opus 5.5", …); each harness maps it to its own ids.
+    pub model: Option<String>,
+    /// The composer's effort ("Low" … "Max").
+    pub effort: Option<String>,
+    pub access: Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    /// "allow_once" | "allow_always" | "reject_once" | "reject_always"
+    pub kind: String,
+}
+
+impl PermissionOption {
+    pub fn allows(&self) -> bool {
+        self.kind.starts_with("allow")
+    }
+}
+
+/// What a session reports. Text and thoughts arrive as deltas to append.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The session exists; prompts sent before this were queued and are now on their way.
+    Ready { agent: String },
+    Text(String),
+    Thought(String),
+    ToolStart { id: String, title: String, kind: String },
+    /// Only the fields that changed are `Some`. `output` replaces the previous output.
+    ToolUpdate { id: String, title: Option<String>, status: Option<ToolStatus>, output: Option<String> },
+    /// The agent wants approval. Answer with `AgentSession::answer(request, Some(option.id))`.
+    Permission { request: u64, title: String, detail: Option<String>, options: Vec<PermissionOption> },
+    /// The agent finished responding to a prompt: "end_turn", "cancelled", "max_tokens",
+    /// "max_turn_requests", "refusal", or "error".
+    TurnEnd { reason: String },
+    /// Something went wrong that the user should see; the session may still be usable.
+    Error(String),
+    /// The agent process is gone. Carries the last lines it printed to stderr.
+    Exited { detail: String },
+}
+
+pub trait AgentSession: Send {
+    /// Send a prompt. If a turn is already running the prompt is queued and sent when it ends.
+    fn prompt(&mut self, text: &str);
+    /// Ask the agent to stop the current turn (it answers with `TurnEnd { reason: "cancelled" }`).
+    /// Queued prompts are dropped and open permission requests are cancelled.
+    fn cancel(&mut self);
+    /// Answer an `Event::Permission`; `None` cancels the request.
+    fn answer(&mut self, request: u64, option: Option<&str>);
+    /// Events since the last call, in order. Never blocks.
+    fn poll(&mut self) -> Vec<Event>;
+    /// A turn is in progress (or prompts are waiting to be sent).
+    fn busy(&self) -> bool;
+    /// The process is still running.
+    fn alive(&mut self) -> bool;
+}
+
+pub trait Harness: Sync {
+    /// Stable id, used in settings and persistence ("omp").
+    fn id(&self) -> &'static str;
+    /// Name shown in the UI.
+    fn name(&self) -> &'static str;
+    /// The executable, if installed.
+    fn program(&self) -> Option<PathBuf>;
+    /// One line telling the user how to install / sign in.
+    fn install_hint(&self) -> &'static str;
+    fn start(&self, cfg: &SessionConfig) -> Result<Box<dyn AgentSession>, String>;
+}
+
+/// omp, driven over ACP (`omp acp`).
+pub static OMP: AcpHarness = AcpHarness {
+    id: "omp",
+    name: "omp",
+    program: "omp",
+    args: &["acp"],
+    extra_args: omp_args,
+    install_hint: "Install omp from omp.sh, then run `omp` in a terminal and sign in with /login.",
+};
+
+// Next up, each one entry once their adapters are installed:
+// pub static CLAUDE: AcpHarness = AcpHarness { id: "claude", name: "Claude Code", program: "claude-code-acp", args: &[], … };
+// pub static CODEX: AcpHarness = AcpHarness { id: "codex", name: "Codex", program: "codex-acp", args: &[], … };
+
+/// Every agent tako knows about, in order of preference.
+pub fn registry() -> Vec<&'static dyn Harness> {
+    vec![&OMP]
+}
+
+pub fn find(id: &str) -> Option<&'static dyn Harness> {
+    registry().into_iter().find(|h| h.id() == id)
+}
+
+/// The first installed harness.
+pub fn first_available() -> Option<&'static dyn Harness> {
+    registry().into_iter().find(|h| h.program().is_some())
+}
+
+/// omp's flags for a session: approvals from the access level, plus model and thinking.
+fn omp_args(cfg: &SessionConfig) -> Vec<String> {
+    let mut a = vec![
+        "--approval-mode".to_string(),
+        match cfg.access {
+            Access::Full => "yolo",
+            // Reads run freely; writes and commands come back to us as permission requests,
+            // which Ask shows to the user and ReadOnly refuses.
+            Access::Ask | Access::ReadOnly => "always-ask",
+        }
+        .to_string(),
+    ];
+    if let Some(m) = cfg.model.as_deref().and_then(omp_model) {
+        a.push("--model".into());
+        a.push(m.into());
+    }
+    if let Some(e) = cfg.effort.as_deref().and_then(omp_thinking) {
+        a.push("--thinking".into());
+        a.push(e.into());
+    }
+    a
+}
+
+/// The composer's model names → omp's fuzzy model ids. Unknown names keep omp's default.
+fn omp_model(name: &str) -> Option<&'static str> {
+    let n = name.to_lowercase();
+    if n.starts_with("opus") {
+        Some("opus")
+    } else if n.starts_with("sonnet") {
+        Some("sonnet")
+    } else if n.starts_with("haiku") {
+        Some("haiku")
+    } else {
+        None
+    }
+}
+
+fn omp_thinking(effort: &str) -> Option<&'static str> {
+    match effort.to_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+/// Resolve a harness's executable through `env::which`.
+pub fn locate(program: &str) -> Option<PathBuf> {
+    env::which(program)
+}

@@ -1,0 +1,520 @@
+//! Agent Client Protocol client (agentclientprotocol.com): JSON-RPC 2.0, one message per line
+//! over the agent's stdin/stdout.
+//!
+//! Flow: `initialize` → `session/new { cwd }` → `session/prompt` per user message, while the
+//! agent streams `session/update` notifications and may call back with
+//! `session/request_permission`. We don't offer the optional filesystem / terminal capabilities,
+//! so the agent reads, writes and runs commands in the worktree itself.
+
+use super::{
+    env,
+    harness::{Access, AgentSession, Event, Harness, PermissionOption, SessionConfig, ToolStatus},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+/// An agent started as `<program> <args…> <extra_args(cfg)…>` that speaks ACP on stdio.
+pub struct AcpHarness {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub extra_args: fn(&SessionConfig) -> Vec<String>,
+    pub install_hint: &'static str,
+}
+
+impl Harness for AcpHarness {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn program(&self) -> Option<PathBuf> {
+        env::which(self.program)
+    }
+    fn install_hint(&self) -> &'static str {
+        self.install_hint
+    }
+    fn start(&self, cfg: &SessionConfig) -> Result<Box<dyn AgentSession>, String> {
+        let exe = self.program().ok_or_else(|| format!("{} isn't installed. {}", self.name, self.install_hint))?;
+        let mut args: Vec<String> = self.args.iter().map(|s| s.to_string()).collect();
+        args.extend((self.extra_args)(cfg));
+        Ok(Box::new(AcpSession::spawn(self.name, &exe, &args, cfg)?))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Initialize,
+    NewSession,
+    Prompt,
+}
+
+#[derive(Default)]
+struct State {
+    session_id: Option<String>,
+    /// Our outstanding requests, by id.
+    pending: HashMap<u64, Pending>,
+    /// Prompts waiting for the session or for the current turn to end.
+    queue: VecDeque<String>,
+    /// A `session/prompt` is outstanding.
+    busy: bool,
+    /// Permission requests shown to the user: our handle → the agent's request id.
+    asks: HashMap<u64, Value>,
+    next_ask: u64,
+    /// Tool calls we've announced, so a stray update can still start one.
+    tools: HashSet<String>,
+}
+
+struct Shared {
+    name: String,
+    cwd: PathBuf,
+    access: Access,
+    stdin: Mutex<Option<ChildStdin>>,
+    next_id: AtomicU64,
+    state: Mutex<State>,
+    tx: Mutex<mpsc::Sender<Event>>,
+    stderr: Mutex<VecDeque<String>>,
+}
+
+pub struct AcpSession {
+    sh: Arc<Shared>,
+    rx: mpsc::Receiver<Event>,
+    child: Child,
+}
+
+impl AcpSession {
+    pub fn spawn(name: &str, exe: &Path, args: &[String], cfg: &SessionConfig) -> Result<AcpSession, String> {
+        if env::log_enabled() {
+            eprintln!("[agent] start {} {} (in {})", exe.display(), args.join(" "), cfg.cwd.display());
+        }
+        let mut child = Command::new(exe)
+            .args(args)
+            .current_dir(&cfg.cwd)
+            .env("PATH", env::search_path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Couldn't start {name}: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        let sh = Arc::new(Shared {
+            name: name.to_string(),
+            cwd: cfg.cwd.clone(),
+            access: cfg.access,
+            stdin: Mutex::new(child.stdin.take()),
+            next_id: AtomicU64::new(1),
+            state: Mutex::new(State::default()),
+            tx: Mutex::new(tx),
+            stderr: Mutex::new(VecDeque::new()),
+        });
+
+        let stderr = child.stderr.take().expect("piped stderr");
+        let err_sh = sh.clone();
+        thread::Builder::new()
+            .name("agent-stderr".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if env::log_enabled() {
+                        eprintln!("[agent stderr] {line}");
+                    }
+                    let mut q = err_sh.stderr.lock().unwrap();
+                    q.push_back(line);
+                    while q.len() > 12 {
+                        q.pop_front();
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let stdout = child.stdout.take().expect("piped stdout");
+        let out_sh = sh.clone();
+        thread::Builder::new()
+            .name("agent-stdout".into())
+            .spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if env::log_enabled() {
+                        eprintln!("[agent ->] {line}");
+                    }
+                    // Agents shouldn't print anything but protocol on stdout; skip anything else.
+                    if let Ok(msg) = serde_json::from_str::<Value>(line) {
+                        handle(&out_sh, &msg);
+                    }
+                }
+                // stdout closed: the agent is gone. Give stderr a moment to drain.
+                thread::sleep(std::time::Duration::from_millis(50));
+                let was_busy = {
+                    let mut st = out_sh.state.lock().unwrap();
+                    let b = st.busy;
+                    st.busy = false;
+                    st.queue.clear();
+                    b
+                };
+                if was_busy {
+                    out_sh.emit(Event::TurnEnd { reason: "error".into() });
+                }
+                let detail = out_sh.stderr.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
+                out_sh.emit(Event::Exited { detail });
+            })
+            .map_err(|e| e.to_string())?;
+
+        sh.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                "clientInfo": { "name": "tako", "title": "Tako", "version": (env!("CARGO_PKG_VERSION")) }
+            }),
+            Pending::Initialize,
+        );
+        Ok(AcpSession { sh, rx, child })
+    }
+}
+
+impl AgentSession for AcpSession {
+    fn prompt(&mut self, text: &str) {
+        self.sh.state.lock().unwrap().queue.push_back(text.to_string());
+        self.sh.pump();
+    }
+
+    fn cancel(&mut self) {
+        let (sid, asks, busy) = {
+            let mut st = self.sh.state.lock().unwrap();
+            st.queue.clear();
+            let asks: Vec<Value> = st.asks.drain().map(|(_, id)| id).collect();
+            (st.session_id.clone(), asks, st.busy)
+        };
+        // An open permission request must be answered "cancelled" when the turn is cancelled.
+        for id in asks {
+            self.sh.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+        }
+        if let (Some(sid), true) = (sid, busy) {
+            self.sh.notify("session/cancel", json!({ "sessionId": sid }));
+        }
+    }
+
+    fn answer(&mut self, request: u64, option: Option<&str>) {
+        let Some(id) = self.sh.state.lock().unwrap().asks.remove(&request) else { return };
+        let outcome = match option {
+            Some(o) => json!({ "outcome": { "outcome": "selected", "optionId": o } }),
+            None => json!({ "outcome": { "outcome": "cancelled" } }),
+        };
+        self.sh.respond(&id, outcome);
+    }
+
+    fn poll(&mut self) -> Vec<Event> {
+        self.rx.try_iter().collect()
+    }
+
+    fn busy(&self) -> bool {
+        let st = self.sh.state.lock().unwrap();
+        st.busy || !st.queue.is_empty()
+    }
+
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        // Closing stdin lets a well-behaved agent exit on its own; kill makes sure.
+        self.sh.stdin.lock().unwrap().take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Shared {
+    fn emit(&self, e: Event) {
+        let _ = self.tx.lock().unwrap().send(e);
+    }
+
+    fn write(&self, v: &Value) {
+        let line = v.to_string();
+        if env::log_enabled() {
+            eprintln!("[agent <-] {line}");
+        }
+        if let Some(w) = self.stdin.lock().unwrap().as_mut() {
+            let _ = w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush());
+        }
+    }
+
+    fn request(&self, method: &str, params: Value, kind: Pending) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.state.lock().unwrap().pending.insert(id, kind);
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }));
+    }
+
+    fn respond(&self, id: &Value, result: Value) {
+        self.write(&json!({ "jsonrpc": "2.0", "id": (id.clone()), "result": result }));
+    }
+
+    fn respond_error(&self, id: &Value, code: i64, message: &str) {
+        self.write(&json!({ "jsonrpc": "2.0", "id": (id.clone()), "error": { "code": code, "message": message } }));
+    }
+
+    /// Send the next queued prompt if the session is ready and idle.
+    fn pump(&self) {
+        let next = {
+            let mut st = self.state.lock().unwrap();
+            match (&st.session_id, st.busy) {
+                (Some(sid), false) => {
+                    let sid = sid.clone();
+                    st.queue.pop_front().map(|text| {
+                        st.busy = true;
+                        (sid, text)
+                    })
+                }
+                _ => None,
+            }
+        };
+        if let Some((sid, text)) = next {
+            self.request("session/prompt", json!({ "sessionId": sid, "prompt": [ { "type": "text", "text": text } ] }), Pending::Prompt);
+        }
+    }
+}
+
+fn handle(sh: &Shared, msg: &Value) {
+    let method = msg.get("method").and_then(Value::as_str);
+    let id = msg.get("id").filter(|v| !v.is_null());
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    match (method, id) {
+        (Some(m), Some(id)) => on_request(sh, m, id, &params),
+        (Some(m), None) => on_notification(sh, m, &params),
+        (None, Some(id)) => on_response(sh, id, msg.get("result"), msg.get("error")),
+        _ => {}
+    }
+}
+
+fn error_text(e: &Value) -> String {
+    let msg = e.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+    match e.get("data") {
+        Some(Value::String(d)) => format!("{msg}: {d}"),
+        Some(d) if !d.is_null() => format!("{msg}: {d}"),
+        _ => msg.to_string(),
+    }
+}
+
+fn on_response(sh: &Shared, id: &Value, result: Option<&Value>, error: Option<&Value>) {
+    let Some(kind) = id.as_u64().and_then(|n| sh.state.lock().unwrap().pending.remove(&n)) else { return };
+    match kind {
+        Pending::Initialize => {
+            if let Some(e) = error {
+                sh.emit(Event::Error(format!("{} didn't start: {}", sh.name, error_text(e))));
+                return;
+            }
+            let cwd = sh.cwd.display().to_string();
+            sh.request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Pending::NewSession);
+        }
+        Pending::NewSession => {
+            if let Some(e) = error {
+                let text = error_text(e);
+                let low = text.to_lowercase();
+                sh.emit(Event::Error(if low.contains("auth") || low.contains("login") || low.contains("credential") {
+                    format!("{} needs you to sign in: run `{}` in a terminal and use /login. ({text})", sh.name, sh.name)
+                } else {
+                    format!("{} couldn't open a session: {text}", sh.name)
+                }));
+                return;
+            }
+            let sid = result.and_then(|r| r.get("sessionId")).and_then(Value::as_str).map(str::to_string);
+            let Some(sid) = sid else {
+                sh.emit(Event::Error(format!("{} didn't return a session id", sh.name)));
+                return;
+            };
+            sh.state.lock().unwrap().session_id = Some(sid);
+            sh.emit(Event::Ready { agent: sh.name.clone() });
+            sh.pump();
+        }
+        Pending::Prompt => {
+            let reason = if let Some(e) = error {
+                sh.emit(Event::Error(error_text(e)));
+                "error".to_string()
+            } else {
+                result.and_then(|r| r.get("stopReason")).and_then(Value::as_str).unwrap_or("end_turn").to_string()
+            };
+            {
+                let mut st = sh.state.lock().unwrap();
+                st.busy = false;
+                st.tools.clear();
+            }
+            sh.emit(Event::TurnEnd { reason });
+            sh.pump();
+        }
+    }
+}
+
+fn on_request(sh: &Shared, method: &str, id: &Value, params: &Value) {
+    if method != "session/request_permission" {
+        // We advertise no fs / terminal capabilities, so nothing else should arrive.
+        sh.respond_error(id, -32601, &format!("tako doesn't implement {method}"));
+        return;
+    }
+    let call = params.get("toolCall").cloned().unwrap_or(Value::Null);
+    let title = call.get("title").and_then(Value::as_str).unwrap_or("Use a tool").to_string();
+    let detail = permission_detail(&call);
+    let options: Vec<PermissionOption> = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|o| {
+                    Some(PermissionOption {
+                        id: o.get("optionId")?.as_str()?.to_string(),
+                        name: o.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        kind: o.get("kind").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let pick = |kinds: &[&str]| kinds.iter().find_map(|k| options.iter().find(|o| o.kind == *k)).map(|o| o.id.clone());
+    match sh.access {
+        Access::Full => match pick(&["allow_once", "allow_always"]) {
+            Some(o) => sh.respond(id, json!({ "outcome": { "outcome": "selected", "optionId": o } })),
+            None => sh.respond(id, json!({ "outcome": { "outcome": "cancelled" } })),
+        },
+        Access::ReadOnly => {
+            match pick(&["reject_once", "reject_always"]) {
+                Some(o) => sh.respond(id, json!({ "outcome": { "outcome": "selected", "optionId": o } })),
+                None => sh.respond(id, json!({ "outcome": { "outcome": "cancelled" } })),
+            }
+            sh.emit(Event::Error(format!("Read-only: refused “{title}”")));
+        }
+        Access::Ask => {
+            let handle = {
+                let mut st = sh.state.lock().unwrap();
+                st.next_ask += 1;
+                let h = st.next_ask;
+                st.asks.insert(h, id.clone());
+                h
+            };
+            sh.emit(Event::Permission { request: handle, title, detail, options });
+        }
+    }
+}
+
+/// A one-line hint of what a permission is for: the command, or the file it touches.
+fn permission_detail(call: &Value) -> Option<String> {
+    let raw = call.get("rawInput");
+    for key in ["command", "cmd", "path", "file_path", "filePath"] {
+        if let Some(s) = raw.and_then(|r| r.get(key)).and_then(Value::as_str) {
+            return Some(s.to_string());
+        }
+    }
+    call.get("locations").and_then(Value::as_array).and_then(|l| l.first()).and_then(|l| l.get("path")).and_then(Value::as_str).map(str::to_string)
+}
+
+fn on_notification(sh: &Shared, method: &str, params: &Value) {
+    if method != "session/update" {
+        return;
+    }
+    let Some(u) = params.get("update") else { return };
+    let kind = u.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+    let text_of = |u: &Value| u.get("content").filter(|c| c.get("type").and_then(Value::as_str) == Some("text")).and_then(|c| c.get("text")).and_then(Value::as_str).map(str::to_string);
+    match kind {
+        "agent_message_chunk" => {
+            if let Some(t) = text_of(u) {
+                sh.emit(Event::Text(t));
+            }
+        }
+        "agent_thought_chunk" => {
+            if let Some(t) = text_of(u) {
+                sh.emit(Event::Thought(t));
+            }
+        }
+        "tool_call" | "tool_call_update" => {
+            let Some(id) = u.get("toolCallId").and_then(Value::as_str).map(str::to_string) else { return };
+            let title = u.get("title").and_then(Value::as_str).map(str::to_string);
+            let status = u.get("status").and_then(Value::as_str).map(tool_status);
+            let output = u.get("content").and_then(Value::as_array).map(|c| content_text(c, &sh.cwd)).filter(|s| !s.is_empty());
+            let new = sh.state.lock().unwrap().tools.insert(id.clone());
+            if new {
+                sh.emit(Event::ToolStart {
+                    id: id.clone(),
+                    title: title.clone().unwrap_or_else(|| "Tool".into()),
+                    kind: u.get("kind").and_then(Value::as_str).unwrap_or("other").to_string(),
+                });
+            }
+            let status = status.filter(|s| *s != ToolStatus::Pending);
+            if (!new && title.is_some()) || status.is_some() || output.is_some() {
+                sh.emit(Event::ToolUpdate { id, title: if new { None } else { title }, status, output });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tool_status(s: &str) -> ToolStatus {
+    match s {
+        "in_progress" => ToolStatus::Running,
+        "completed" => ToolStatus::Done,
+        "failed" => ToolStatus::Failed,
+        _ => ToolStatus::Pending,
+    }
+}
+
+/// Tool-call content as the feed's body markup ("✓ …" ok, "✗ …" errors, plain otherwise).
+fn content_text(items: &[Value], cwd: &Path) -> String {
+    let mut out: Vec<String> = vec![];
+    for it in items {
+        match it.get("type").and_then(Value::as_str) {
+            Some("content") => {
+                if let Some(t) = it.get("content").and_then(|c| c.get("text")).and_then(Value::as_str) {
+                    out.push(t.trim_end().to_string());
+                }
+            }
+            Some("diff") => {
+                let path = it.get("path").and_then(Value::as_str).unwrap_or("");
+                let shown = Path::new(path).strip_prefix(cwd).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+                let old = it.get("oldText").and_then(Value::as_str).unwrap_or("");
+                let new = it.get("newText").and_then(Value::as_str).unwrap_or("");
+                let (add, del) = line_delta(old, new);
+                out.push(format!("✓ {shown}  +{add} −{del}"));
+            }
+            Some("terminal") => out.push("(terminal output)".into()),
+            _ => {}
+        }
+    }
+    out.join("\n")
+}
+
+/// Rough added / removed line counts between two versions of a file.
+fn line_delta(old: &str, new: &str) -> (usize, usize) {
+    let mut count: HashMap<&str, i64> = HashMap::new();
+    for l in old.lines() {
+        *count.entry(l).or_default() += 1;
+    }
+    let mut add = 0;
+    for l in new.lines() {
+        let c = count.entry(l).or_default();
+        if *c > 0 {
+            *c -= 1;
+        } else {
+            add += 1;
+        }
+    }
+    let del = count.values().filter(|c| **c > 0).map(|c| *c as usize).sum();
+    (add, del)
+}

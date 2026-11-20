@@ -108,8 +108,18 @@ pub struct ChatState {
     pub tab_scroll: ScrollHandle,
     tab_scrolled_to: Option<(usize, usize)>,
     pending_send: bool,
-    /// Worktrees still being set up (mock), by thread id → when setup started.
-    pub setup: HashMap<usize, std::time::Instant>,
+    /// Worktrees still being set up, by thread id.
+    pub setup: HashMap<usize, Setup>,
+    /// Chats with a real agent attached, by thread id.
+    pub live: HashMap<usize, crate::agent::feed::Live>,
+}
+
+/// The "Setting up worktree" strip's state. `label: None` is the demo, which runs on a timer;
+/// real setups carry the current step and say when they finished.
+pub struct Setup {
+    pub start: std::time::Instant,
+    pub label: Option<String>,
+    pub done: Option<std::time::Instant>,
 }
 
 /// Mock worktree setup: how long "Setting up worktree" runs before the agent starts,
@@ -155,6 +165,7 @@ impl ChatState {
             entering_tab: None,
             tab_scroll: ScrollHandle::new(),
             setup: HashMap::new(),
+            live: HashMap::new(),
             tab_scrolled_to: None,
             pending_send: false,
         }
@@ -223,6 +234,46 @@ impl ChatState {
         self.next_key
     }
 
+    /// The blocks the feed is showing (without ones animating out).
+    pub fn shown_blocks(&self) -> Vec<Block> {
+        self.items.iter().filter(|i| i.leave.is_none()).map(|i| i.block.clone()).collect()
+    }
+
+    /// The (thread, chat tab) the feed is showing.
+    pub fn on_screen(&self) -> (usize, usize) {
+        (self.thread_id, self.chat_tab)
+    }
+
+    /// Replace a chat session's transcript. On screen, the feed is updated in place: changed
+    /// blocks are swapped, new ones animate in, removed ones animate out.
+    pub fn set_transcript(&mut self, sess: (usize, usize), blocks: Vec<Block>) {
+        if sess != self.on_screen() {
+            self.stored.insert(sess, blocks);
+            return;
+        }
+        let near = self.near_bottom() || self.items.is_empty();
+        let live: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].leave.is_none()).collect();
+        let mut stagger = 0;
+        for (j, b) in blocks.iter().enumerate() {
+            if let Some(&i) = live.get(j) {
+                if self.items[i].block != *b {
+                    self.items[i].block = b.clone();
+                }
+            } else {
+                let k = self.key();
+                self.items.push(FeedItem { key: k, block: b.clone(), enter: Some((Tween::new(300.), stagger)), leave: None, h: Rc::default() });
+                stagger += 1;
+            }
+        }
+        for &i in live.iter().skip(blocks.len()) {
+            self.items[i].leave = Some(Tween::new(260.));
+        }
+        self.running = blocks.last() == Some(&Block::Thinking);
+        if near && self.scroll_anim.is_none() {
+            self.scroll_anim = Some((Tween::new(520.), -f32::from(self.scroll.offset().y)));
+        }
+    }
+
     fn near_bottom(&self) -> bool {
         let off = -f32::from(self.scroll.offset().y);
         let max = f32::from(self.scroll.max_offset().y);
@@ -279,6 +330,17 @@ impl TakoApp {
             return;
         }
         input.update(cx, |s, cx| s.set_value("", window, cx));
+        // Real projects and real chats go to an actual agent in an actual worktree.
+        if self.view == crate::app::View::Home {
+            if let Some(root) = self.projects.iter().find(|p| p.id == self.ctx.project).and_then(|p| p.path.clone()) {
+                self.start_real_chat(root, text, window, cx);
+                return;
+            }
+        } else if self.thread().is_real() {
+            let id = self.active;
+            self.send_real(id, text, cx);
+            return;
+        }
         if self.view == crate::app::View::Home {
             // A prompt from Home starts a new worktree and moves you to Chats.
             let nid = self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1;
@@ -294,7 +356,7 @@ impl TakoApp {
                 .chars()
                 .take(24)
                 .collect();
-            let repo = "tako".to_string();
+            let repo = if self.projects.iter().any(|p| p.id == self.ctx.project) { self.ctx.project.clone() } else { "tako".to_string() };
             self.threads.insert(
                 0,
                 Thread {
@@ -307,10 +369,11 @@ impl TakoApp {
                     running: false,
                     unread: false,
                     ago_min: 0,
+                    path: None,
                 },
             );
             self.chat.stored.insert((nid, 0), vec![]);
-            self.chat.setup.insert(nid, std::time::Instant::now());
+            self.chat.setup.insert(nid, Setup { start: std::time::Instant::now(), label: None, done: None });
             self.active = nid;
             self.view = crate::app::View::Chats;
             let threads = self.threads.clone();
@@ -336,7 +399,7 @@ impl TakoApp {
         let steps = data::agent_steps();
         let n = steps.len();
         // a fresh worktree is still being set up: the agent starts once it's ready
-        let wait = self.chat.setup.get(&id).map(|t0| (SETUP_MS as u64).saturating_sub(t0.elapsed().as_millis() as u64)).unwrap_or(0);
+        let wait = self.chat.setup.get(&id).map(|s| (SETUP_MS as u64).saturating_sub(s.start.elapsed().as_millis() as u64)).unwrap_or(0);
         for (i, s) in steps.into_iter().enumerate() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(wait + 700 * (i as u64 + 1))).await;
@@ -377,6 +440,10 @@ impl TakoApp {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        let id = self.active;
+        if self.cancel_real(id, cx) {
+            return;
+        }
         self.chat.remove_thinking();
         self.chat.running = false;
         self.chat.insert_blocks(vec![Block::Text("_Stopped._".into())]);
@@ -721,6 +788,7 @@ impl TakoApp {
                 Block::Text(_) => (14., 14.),
                 Block::Tool { .. } => (4., 4.),
                 Block::Thinking => (0., 0.),
+                Block::Ask { .. } => (8., 10.),
             }
         };
         let mut prev_mb = 0.;
@@ -791,30 +859,39 @@ impl TakoApp {
     /// across it; when done it says ready, then tucks away.
     fn render_wt_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.chat.thread_id;
-        let t0 = *self.chat.setup.get(&id)?;
-        let ms = t0.elapsed().as_secs_f32() * 1000.;
-        if ms >= SETUP_MS + 900. + SETUP_OUT_MS {
+        let branch = self.threads.iter().find(|th| th.id == id).map(|th| th.branch.clone()).unwrap_or_default();
+        let setup = self.chat.setup.get(&id)?;
+        let ms = setup.start.elapsed().as_secs_f32() * 1000.;
+        // (fill 0–1, finished, ms since it finished, step text)
+        let (fill, done, after, stage): (f32, bool, f32, SharedString) = match &setup.label {
+            // real: git reports steps, not percentages, so creep towards 90% until it's done
+            Some(label) => match setup.done {
+                Some(d) => (1., true, d.elapsed().as_secs_f32() * 1000., "Ready".into()),
+                None => (0.06 + 0.84 * (1. - (-ms / 4000.).exp()), false, 0., label.clone().into()),
+            },
+            // demo: quick start, slows near the end
+            None => {
+                let p = (ms / SETUP_MS).min(1.);
+                let stage: SharedString = if p >= 1. {
+                    "Ready".into()
+                } else if p < 0.3 {
+                    "Creating worktree".into()
+                } else if p < 0.65 {
+                    format!("Checking out {branch}").into()
+                } else {
+                    "Running setup command".into()
+                };
+                (if p >= 1. { 1. } else { 0.04 + 0.96 * (1. - (1. - p).powf(2.2)) }, p >= 1., (ms - SETUP_MS).max(0.), stage)
+            }
+        };
+        if done && after >= 900. + SETUP_OUT_MS {
             self.chat.setup.remove(&id);
             return None;
         }
         window.request_animation_frame();
         let t = cx.t();
-        let p = (ms / SETUP_MS).min(1.);
-        let done = p >= 1.;
-        // quick start, slows near the end, like real progress
-        let fill = if done { 1. } else { 0.04 + 0.96 * (1. - (1. - p).powf(2.2)) };
-        let out = ((ms - SETUP_MS - 900.) / SETUP_OUT_MS).clamp(0., 1.);
+        let out = ((after - 900.) / SETUP_OUT_MS).clamp(0., 1.);
         let k = 1. - ease_snappy(out);
-        let branch = self.threads.iter().find(|th| th.id == id).map(|th| th.branch.clone()).unwrap_or_default();
-        let stage: SharedString = if done {
-            "Ready".into()
-        } else if p < 0.3 {
-            "Creating worktree".into()
-        } else if p < 0.65 {
-            format!("Checking out {branch}").into()
-        } else {
-            "Running setup command".into()
-        };
         // follows the theme, both while loading and when ready
         let accent = t.accent;
         let sweep = (ms % 1100.) / 1100.;
@@ -1061,6 +1138,52 @@ fn block_view(b: &Block, key: usize, open: bool, t: Theme, cx: &mut Context<Tako
                                 div().text_color(c).child(l.to_string())
                             })),
                     )
+                })
+                .into_any_element()
+        }
+        Block::Ask { request, title, detail, options, answer } => {
+            let request = *request;
+            let answered = answer.is_some();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if answered { t.border } else { t.accent.opacity(0.55) })
+                .bg(t.surface)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("shield", 15., if answered { t.text_3 } else { t.accent }))
+                        .child(div().flex_1().min_w_0().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(title.clone())),
+                )
+                .when_some(detail.clone(), |d, s| d.child(div().font_family(MONO).text_size(px(12.)).text_color(t.text_2).truncate().child(s)))
+                .child(match answer {
+                    Some(a) => div().text_size(px(12.5)).text_color(t.text_3).child(format!("You chose: {a}")).into_any_element(),
+                    None => div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(options.iter().enumerate().map(|(i, (oid, label, allows))| {
+                            let (oid, label, allows) = (oid.clone(), label.clone(), *allows);
+                            div()
+                                .id(("ask-opt", key * 16 + i))
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(allows, |d| d.bg(t.accent).text_color(white()).hover(|d| d.bg(t.accent_2)))
+                                .when(!allows, |d| d.border_1().border_color(t.border).text_color(t.text).hover(|d| d.bg(t.surface_hover)))
+                                .child(label.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| this.answer_ask(request, &oid, &label, cx)))
+                        }))
+                        .into_any_element(),
                 })
                 .into_any_element()
         }

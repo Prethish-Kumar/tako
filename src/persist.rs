@@ -29,6 +29,40 @@ pub struct Saved {
     pub automations: Option<Vec<crate::pages::automations::Automation>>,
     pub auto_next_id: usize,
     pub plugins: Option<Vec<String>>,
+    /// Repository folders of real projects, by project id.
+    pub project_paths: BTreeMap<String, String>,
+    /// Chats backed by real worktrees (the demo chats are rebuilt from data.rs every launch).
+    pub real_threads: Vec<SavedThread>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct SavedThread {
+    pub id: usize,
+    pub title: String,
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    pub pr: u32,
+    pub pr_state: String,
+}
+
+fn pr_state_name(s: data::PrState) -> &'static str {
+    match s {
+        data::PrState::Open => "open",
+        data::PrState::Merged => "merged",
+        data::PrState::Draft => "draft",
+        data::PrState::Closed => "closed",
+    }
+}
+
+fn pr_state_from(s: &str) -> data::PrState {
+    match s {
+        "open" => data::PrState::Open,
+        "merged" => data::PrState::Merged,
+        "closed" => data::PrState::Closed,
+        _ => data::PrState::Draft,
+    }
 }
 
 fn path() -> PathBuf {
@@ -79,6 +113,22 @@ impl TakoApp {
             automations: Some(self.pages.auto.autos.clone()),
             auto_next_id: self.pages.auto.next_id,
             plugins: Some(self.pages.plugins.installed_order.iter().map(|s| s.to_string()).collect()),
+            project_paths: self.projects.iter().filter_map(|p| p.path.clone().map(|path| (p.id.to_string(), path))).collect(),
+            real_threads: self
+                .threads
+                .iter()
+                .filter_map(|t| {
+                    Some(SavedThread {
+                        id: t.id,
+                        title: t.title.clone(),
+                        repo: t.repo.clone(),
+                        branch: t.branch.clone(),
+                        path: t.path.clone()?,
+                        pr: t.pr,
+                        pr_state: pr_state_name(t.pr_state).into(),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -119,8 +169,35 @@ impl TakoApp {
                     name: leak(name),
                     icon: crate::pix::icon_ids().find(|i| i == icon).unwrap_or("star"),
                     label: label.as_deref().map(leak),
+                    path: sv.project_paths.get(id).cloned(),
                 })
                 .collect();
+        }
+        // real chats whose worktree still exists come back (their transcript doesn't, yet)
+        for st in &sv.real_threads {
+            if !std::path::Path::new(&st.path).is_dir() || self.threads.iter().any(|t| t.path.as_deref() == Some(st.path.as_str())) {
+                continue;
+            }
+            let id = if self.threads.iter().any(|t| t.id == st.id) { self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1 } else { st.id };
+            self.threads.insert(
+                0,
+                data::Thread {
+                    id,
+                    title: st.title.clone(),
+                    repo: st.repo.clone(),
+                    pr: st.pr,
+                    pr_state: pr_state_from(&st.pr_state),
+                    branch: st.branch.clone(),
+                    running: false,
+                    unread: false,
+                    ago_min: 0,
+                    path: Some(st.path.clone()),
+                },
+            );
+            self.chat.set_transcript(
+                (id, 0),
+                vec![data::Block::Text(format!("_Worktree `{}` · send a message to keep going._", st.branch))],
+            );
         }
         let c = &sv.ctx;
         if let Some(v) = c.get("access").and_then(|v| crate::ctx::ACCESS.iter().find(|a| a.id == v)) {

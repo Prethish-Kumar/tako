@@ -1,0 +1,21 @@
+//! Real agents, real worktrees, real git. Nothing in here touches GPUI, so it can be
+//! unit-tested on its own (`cargo test`), and the UI only ever sees the small, harness-neutral
+//! types from `harness`.
+//!
+//! - `harness` — the interface every coding agent implements (`Harness`, `AgentSession`,
+//!   `Event`), plus the registry of known agents.
+//! - `acp` — a client for the Agent Client Protocol. omp runs through it today; Claude Code and
+//!   Codex (via their ACP adapters) are one registry entry each.
+//! - `workspace` — projects on disk and per-chat git worktrees (with copy-on-write build caches).
+//! - `git` — status / stage / commit / push, and pull requests through `gh`.
+//! - `env` — finding command-line tools from a GUI app, which doesn't inherit the shell's PATH.
+
+pub mod acp;
+pub mod env;
+pub mod feed;
+pub mod git;
+pub mod harness;
+pub mod workspace;
+
+#[cfg(test)]
+mod tests;

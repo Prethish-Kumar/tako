@@ -56,3 +56,33 @@ GPUI (`gpui-pre` 0.3.12) + gpui-component via `gpui-kit` 0.10.
 - In a `TAKO_ACT` script, `view:home|chats|…` switches pages and `shot:path.png` captures
   the current frame mid-script. In snapshot mode follow a switch with `draw` so the
   transition starts then, e.g. `view:chats;draw;wait:90;shot:/tmp/f.png`.
+
+## Agents, worktrees and git (real projects)
+Demo projects/chats (no path on disk) stay scripted. Projects added through **New project**
+(open a folder, clone, or start from scratch) are real repositories, and a prompt from Home on
+one of them:
+1. creates a git worktree at `~/.tako/worktrees/<project>/<name>` on a new branch
+   `<project>/<name>`, cloning ignored build caches (`target/`, `node_modules/`, `.venv`, or the
+   paths in `.worktreeinclude`) with copy-on-write — never a slow full copy;
+2. starts a coding agent in it (`agent::harness::first_available()`, today omp via `omp acp`)
+   and streams its events into the feed;
+3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,
+   commit & push, commit & create PR (`gh pr create --fill`), and the PR button opens the PR.
+
+Code:
+- `src/agent/` — UI-free core with unit tests (`cargo test agent::`; needs `git` and `python3`).
+  - `harness.rs` — the interface: `Harness` (an installable agent) → `AgentSession`
+    (prompt / cancel / answer permission / poll events) → `Event`. Registry in `registry()`.
+  - `acp.rs` — Agent Client Protocol client. A new ACP agent is one `AcpHarness` entry
+    (e.g. Claude Code via `claude-code-acp`, Codex via `codex-acp`); an agent with its own
+    protocol implements `Harness` + `AgentSession` and maps its frames to `Event`.
+  - `feed.rs` — builds the chat transcript (`Vec<Block>`) from events.
+  - `workspace.rs` — open / clone / init repos, create / remove worktrees, copy-on-write caches.
+  - `git.rs` — status with line counts, stage, commit, push, `gh` PRs. All non-interactive.
+  - `env.rs` — finds `omp` / `git` / `gh` from a GUI app (adds ~/.bun/bin, /opt/homebrew/bin, …);
+    `TAKO_OMP=/path/to/omp` etc. override; `TAKO_AGENT_LOG=1` logs protocol traffic to stderr.
+- `src/agent_ui.rs` — the app side: starting real chats, pumping events into the feed,
+  permission cards, the real source-control panel, adding projects.
+
+Access chip → agent: **Full access** runs omp with `--approval-mode yolo`; **Ask before edits**
+shows each write / command as a card with the agent's options; **Read-only** refuses them.

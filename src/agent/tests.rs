@@ -251,6 +251,7 @@ fn projects_worktrees_and_git() {
     assert_eq!((st[0].path.as_str(), st[0].status, st[0].add, st[0].del, st[0].staged), ("a.txt", 'M', 1, 0, false));
     assert_eq!((st[1].path.as_str(), st[1].status, st[1].add), ("new.txt", 'A', 3));
     assert!(git::diff(w, "a.txt").contains("+two"));
+    assert_eq!(git::files(w), vec![".gitignore", "a.txt", "new.txt"]);
     assert!(git::diff(w, "new.txt").contains("+y"));
 
     git::stage(w, &["new.txt"]).unwrap();

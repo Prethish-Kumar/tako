@@ -88,7 +88,7 @@ impl CtxState {
         CtxState {
             access: "full",
             env: "local",
-            project: "tako".into(),
+            project: String::new(),
             branch: "main".into(),
             model: "Opus 5.5",
             effort: "High",

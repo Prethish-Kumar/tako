@@ -186,7 +186,7 @@ pub struct TakoApp {
 
 impl TakoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let threads = data::threads();
+        let threads: Vec<Thread> = vec![];
         let mut s = TakoApp {
             view: View::Home,
             nav: NavFx::new(View::Home),
@@ -195,8 +195,8 @@ impl TakoApp {
             sidebar_at: None,
             right_at: None,
             sidebar_k: 1.,
-            projects: data::projects(),
-            active: 1,
+            projects: vec![],
+            active: 0,
             focus: cx.focus_handle(),
             sidebar: SidebarState::default(),
             chat: ChatState::new(window, cx),
@@ -315,7 +315,20 @@ impl TakoApp {
     }
 
     pub fn thread(&self) -> &Thread {
-        self.threads.iter().find(|t| t.id == self.active).unwrap_or(&self.threads[0])
+        // with no chats yet, an empty stand-in keeps the views that ask for "the current chat" simple
+        static NONE: std::sync::LazyLock<Thread> = std::sync::LazyLock::new(|| Thread {
+            id: 0,
+            title: String::new(),
+            repo: String::new(),
+            pr: 0,
+            pr_state: data::PrState::Draft,
+            branch: String::new(),
+            running: false,
+            unread: false,
+            ago_min: 0,
+            path: None,
+        });
+        self.threads.iter().find(|t| t.id == self.active).or(self.threads.first()).unwrap_or(&NONE)
     }
 
     pub fn open_thread(&mut self, id: usize, cx: &mut Context<Self>) {

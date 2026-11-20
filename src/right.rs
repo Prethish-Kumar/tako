@@ -89,28 +89,6 @@ const ACTIONS: &[Action] = &[
     Action { id: "storybook", name: "Storybook", cmd: "bun run storybook", server: true, port: 6006, ok: "", ms: 0 },
 ];
 
-/// The worktree's files for the Files view.
-const TREE_FILES: &[&str] = &[
-    "src/components/chat/Timeline.tsx",
-    "src/components/chat/timeline.collapse.test.ts",
-    "src/components/chat/Divider.tsx",
-    "src/components/chat/Row.tsx",
-    "src/components/chat/ResumedHeader.tsx",
-    "src/lib/timeline.ts",
-    "src/lib/session.ts",
-    "src/styles/timeline.css",
-    "src/styles/tokens.css",
-    "src/app.tsx",
-    "tests/fixtures.ts",
-    "tests/setup.ts",
-    "CHANGELOG.md",
-    "PLAN.md",
-    "README.md",
-    "package.json",
-    "tsconfig.json",
-    "bun.lockb",
-];
-
 pub struct RightState {
     pub view: RpView,
     pub scm: HashMap<usize, Scm>,
@@ -155,7 +133,7 @@ impl RightState {
             msg,
             filter,
             msg_owner: 0,
-            open_dirs: ["src", "src/components", "src/components/chat", "src/lib"].iter().map(|s| s.to_string()).collect(),
+            open_dirs: ["src".to_string()].into_iter().collect(),
             actions: HashMap::new(),
             open_file: None,
             viewed: HashSet::new(),
@@ -247,8 +225,7 @@ impl TakoApp {
         if let Some(real) = self.real_changes() {
             return real;
         }
-        let done = self.right.scm.get(&self.wt_id()).map(|s| s.done.clone()).unwrap_or_default();
-        data::changes().into_iter().filter(|c| !done.contains(c.path)).collect()
+        vec![]
     }
 
     fn stage_all(&mut self, cx: &mut Context<Self>) {
@@ -489,9 +466,8 @@ impl TakoApp {
         };
         let checks: Option<&str> = match th.pr_state {
             PrState::Merged => None,
+            // (CI checks aren't read yet; only show that the agent is still working)
             _ if th.running => Some("run"),
-            _ if th.id == 1 => Some("bad"),
-            PrState::Open => Some("ok"),
             _ => None,
         };
         let rp_btn = |id: &'static str| {
@@ -940,7 +916,8 @@ impl TakoApp {
             files: Vec<String>,
         }
         let mut root = Node::default();
-        for p in TREE_FILES {
+        let files = self.right.real.get(&self.wt_id()).map(|r| r.files.clone()).unwrap_or_default();
+        for p in &files {
             let parts: Vec<&str> = p.split('/').collect();
             let mut n = &mut root;
             for (i, part) in parts.iter().enumerate() {
@@ -993,7 +970,7 @@ impl TakoApp {
                     })),
                 Row::File { full, name, d, st } => {
                     let c = st.map(|s| st_color(&t, s)).unwrap_or(t.text);
-                    let changed = data::changes().into_iter().find(|c| c.path == full).map(|c| c.path);
+                    let changed = live.iter().find(|c| c.path == full).map(|c| c.path);
                     base.pl(px(30. + d as f32 * 14.))
                         .child(icon(file_icon(&full), 15., t.text_3))
                         .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_color(c).when(st == Some("D"), |d| d.line_through()).child(name))
@@ -1185,7 +1162,7 @@ pub fn act(app: &mut TakoApp, k: &str, v: &str, window: &mut Window, cx: &mut Co
         "rpstage" => {
             if v == "all" || v.is_empty() {
                 app.stage_all(cx)
-            } else if let Some(c) = data::changes().into_iter().find(|c| c.path.ends_with(v)) {
+            } else if let Some(c) = app.live_changes().into_iter().find(|c| c.path.ends_with(v)) {
                 app.scm_mut().staged.insert(c.path);
             }
         }

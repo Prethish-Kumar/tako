@@ -175,13 +175,7 @@ impl ChatState {
         self.sessions
             .entry(id)
             .or_insert_with(|| {
-                let mut tabs = vec![Tab { id: 0, kind: TabKind::Chat, name: "Chat".into() }];
-                if id == 1 {
-                    tabs.push(Tab { id: 1, kind: TabKind::Chat, name: "Review".into() });
-                    tabs.push(Tab { id: 2, kind: TabKind::Diff, name: "Changes".into() });
-                    tabs.push(Tab { id: 3, kind: TabKind::Browser, name: "localhost:3000".into() });
-                    tabs.push(Tab { id: 4, kind: TabKind::Terminal, name: "Terminal".into() });
-                }
+                let tabs = vec![Tab { id: 0, kind: TabKind::Chat, name: "Chat".into() }];
                 Session { tabs, active: 0, last_chat: 0 }
             })
             .clone()
@@ -204,20 +198,13 @@ impl ChatState {
         self.tabs = s.tabs;
         self.active_tab = s.active;
         self.chat_tab = s.last_chat;
-        let th = threads.iter().find(|t| t.id == id).unwrap_or(&threads[0]).clone();
-        self.show_chat(&th, self.chat_tab);
+        let tab = self.chat_tab;
+        self.show_chat(id, tab);
     }
 
-    fn show_chat(&mut self, th: &Thread, tab: usize) {
+    fn show_chat(&mut self, id: usize, tab: usize) {
         self.chat_tab = tab;
-        let blocks = self.stored.remove(&(th.id, tab)).unwrap_or_else(|| match tab {
-            0 => data::transcript(th),
-            1 if th.id == 1 => vec![
-                Block::User { text: "Review the open diff in this worktree and flag anything risky.".into(), steer: false },
-                Block::Text("Read all three files. The divider change is safe; the CSS collapse drops the hr opacity, which is intentional per the PR. One nit: `showDivider` could live in `groupItems` so tests don't need to render.".into()),
-            ],
-            _ => vec![],
-        });
+        let blocks = self.stored.remove(&(id, tab)).unwrap_or_default();
         self.items.clear();
         self.open_tools.clear();
         for b in blocks {
@@ -324,134 +311,32 @@ impl TakoApp {
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = if self.view == crate::app::View::Home { self.home_input() } else { self.chat.input.clone() };
+        let home = self.view == crate::app::View::Home;
+        let input = if home { self.home_input() } else { self.chat.input.clone() };
         let text = input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
-        input.update(cx, |s, cx| s.set_value("", window, cx));
-        // Real projects and real chats go to an actual agent in an actual worktree.
-        if self.view == crate::app::View::Home {
-            if let Some(root) = self.projects.iter().find(|p| p.id == self.ctx.project).and_then(|p| p.path.clone()) {
-                self.start_real_chat(root, text, window, cx);
-                return;
-            }
+        if home {
+            // a prompt from Home starts a new chat in a new worktree of the composer's project
+            let project = self.projects.iter().find(|p| p.id == self.ctx.project).or(self.projects.first()).map(|p| (p.id.to_string(), p.path.clone()));
+            let Some((id, Some(root))) = project else {
+                self.toast("Add a project first — New project in the sidebar", cx);
+                return; // keep what was typed
+            };
+            self.ctx.project = id;
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.start_real_chat(root, text, window, cx);
         } else if self.thread().is_real() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
             let id = self.active;
             self.send_real(id, text, cx);
-            return;
         }
-        if self.view == crate::app::View::Home {
-            // A prompt from Home starts a new worktree and moves you to Chats.
-            let nid = self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-            let slug: String = text
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect::<String>()
-                .split('-')
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("-")
-                .chars()
-                .take(24)
-                .collect();
-            let repo = if self.projects.iter().any(|p| p.id == self.ctx.project) { self.ctx.project.clone() } else { "tako".to_string() };
-            self.threads.insert(
-                0,
-                Thread {
-                    id: nid,
-                    title: text.chars().take(40).collect(),
-                    repo: repo.clone(),
-                    pr: 2150 + nid as u32,
-                    pr_state: data::PrState::Draft,
-                    branch: format!("{repo}/{}", if slug.is_empty() { "task".into() } else { slug }),
-                    running: false,
-                    unread: false,
-                    ago_min: 0,
-                    path: None,
-                },
-            );
-            self.chat.stored.insert((nid, 0), vec![]);
-            self.chat.setup.insert(nid, Setup { start: std::time::Instant::now(), label: None, done: None });
-            self.active = nid;
-            self.view = crate::app::View::Chats;
-            let threads = self.threads.clone();
-            self.chat.load(&threads, nid);
-        }
-        let c = &mut self.chat;
-        c.remove_thinking();
-        let near = c.near_bottom() || c.items.is_empty();
-        let k1 = c.key();
-        let k2 = c.key();
-        c.items.push(FeedItem { key: k1, block: Block::User { text, steer: false }, enter: Some((Tween::new(300.), 0)), leave: None, h: Rc::default() });
-        c.items.push(FeedItem { key: k2, block: Block::Thinking, enter: Some((Tween::new(300.), 1)), leave: None, h: Rc::default() });
-        if near {
-            c.scroll_anim = Some((Tween::new(520.), -f32::from(c.scroll.offset().y)));
-        }
-        c.running = true;
-        let sess = (c.thread_id, c.chat_tab);
-        let id = self.active;
-        if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
-            t.running = true;
-            t.ago_min = 0;
-        }
-        let steps = data::agent_steps();
-        let n = steps.len();
-        // a fresh worktree is still being set up: the agent starts once it's ready
-        let wait = self.chat.setup.get(&id).map(|s| (SETUP_MS as u64).saturating_sub(s.start.elapsed().as_millis() as u64)).unwrap_or(0);
-        for (i, s) in steps.into_iter().enumerate() {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(wait + 700 * (i as u64 + 1))).await;
-                this.update(cx, |this, cx| {
-                    let last = i == n - 1;
-                    let c = &mut this.chat;
-                    let on_screen = (c.thread_id, c.chat_tab) == sess;
-                    if on_screen {
-                        if !c.items.iter().any(|it| it.leave.is_none() && it.block == Block::Thinking) {
-                            return; // stopped
-                        }
-                        c.insert_blocks(vec![s]);
-                        if last {
-                            c.remove_thinking();
-                            c.running = false;
-                        }
-                    } else {
-                        if !c.stored.get(&sess).is_some_and(|v| v.contains(&Block::Thinking)) {
-                            return;
-                        }
-                        c.step_offscreen(sess, s, last);
-                    }
-                    if last {
-                        if let Some(t) = this.threads.iter_mut().find(|t| t.id == sess.0) {
-                            t.running = false;
-                            if !on_screen {
-                                t.unread = true;
-                            }
-                        }
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
-        }
-        cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         let id = self.active;
-        if self.cancel_real(id, cx) {
-            return;
-        }
-        self.chat.remove_thinking();
-        self.chat.running = false;
-        self.chat.insert_blocks(vec![Block::Text("_Stopped._".into())]);
-        let id = self.active;
-        if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
-            t.running = false;
-        }
-        cx.notify();
+        self.cancel_real(id, cx);
     }
 
     pub fn activate_tab(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -460,8 +345,8 @@ impl TakoApp {
 
         if tab.kind == TabKind::Chat && tab.id != self.chat.chat_tab {
             self.chat.save_session();
-            let th = self.thread().clone();
-            self.chat.show_chat(&th, id);
+            let tid = self.chat.thread_id;
+            self.chat.show_chat(tid, id);
         }
         cx.notify();
     }
@@ -524,8 +409,8 @@ impl TakoApp {
             let next = c.tabs.get(i).or(c.tabs.get(i - 1)).map(|t| t.id).unwrap_or(0);
             if c.chat_tab == id {
                 c.chat_tab = 0;
-                let th = self.thread().clone();
-                self.chat.show_chat(&th, 0);
+                let tid = self.chat.thread_id;
+                self.chat.show_chat(tid, 0);
             }
             self.activate_tab(next, cx);
         }

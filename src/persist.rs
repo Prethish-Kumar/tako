@@ -164,6 +164,8 @@ impl TakoApp {
             self.projects = sv
                 .projects
                 .iter()
+                // projects saved before the demo data went away have no folder: drop them
+                .filter(|(id, ..)| sv.project_paths.contains_key(id))
                 .map(|(id, name, icon, label)| data::Project {
                     id: leak(id),
                     name: leak(name),
@@ -212,8 +214,10 @@ impl TakoApp {
         if let Some(v) = c.get("effort").and_then(|v| pick(crate::ctx::EFFORT, v)) {
             self.ctx.effort = v;
         }
-        if let Some(v) = c.get("project") {
+        if let Some(v) = c.get("project").filter(|v| self.projects.iter().any(|p| p.id == v.as_str())) {
             self.ctx.project = v.clone();
+        } else if let Some(p) = self.projects.first() {
+            self.ctx.project = p.id.to_string();
         }
         if let Some(v) = c.get("branch") {
             self.ctx.branch = v.clone();

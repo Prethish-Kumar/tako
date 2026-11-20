@@ -49,6 +49,8 @@ fn intern(s: &str) -> &'static str {
 /// Git state of a real chat's worktree, for the right panel.
 pub struct RealGit {
     pub changes: Vec<Change>,
+    /// Every file in the worktree, for the Files view.
+    pub files: Vec<String>,
     pub pr_url: Option<String>,
     pub at: Instant,
     pub loading: bool,
@@ -393,23 +395,24 @@ impl TakoApp {
     /// Re-read git status, ahead count and the PR for a real chat (in the background).
     pub fn refresh_git(&mut self, id: usize, cx: &mut Context<Self>) {
         let Some(dir) = self.wt_path(id) else { return };
-        let entry = self.right.real.entry(id).or_insert_with(|| RealGit { changes: vec![], pr_url: None, at: Instant::now(), loading: false });
+        let entry = self.right.real.entry(id).or_insert_with(|| RealGit { changes: vec![], files: vec![], pr_url: None, at: Instant::now(), loading: false });
         if entry.loading {
             return;
         }
         entry.loading = true;
         cx.spawn(async move |this, cx| {
-            let (status, ahead, pr) = cx
+            let (status, files, ahead, pr) = cx
                 .background_executor()
                 .spawn(async move {
                     let status = git::status(&dir);
+                    let files = git::files(&dir);
                     let ahead = git::ahead(&dir);
                     let pr = if git::gh_available() { git::pr_view(&dir).ok().flatten() } else { None };
-                    (status, ahead, pr)
+                    (status, files, ahead, pr)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.apply_git(id, status, ahead, pr);
+                this.apply_git(id, status, files, ahead, pr);
                 cx.notify();
             })
             .ok();
@@ -417,13 +420,13 @@ impl TakoApp {
         .detach();
     }
 
-    fn apply_git(&mut self, id: usize, status: Result<Vec<git::FileChange>, String>, ahead: u32, pr: Option<git::Pr>) {
-        let files = status.unwrap_or_default();
-        let changes: Vec<Change> = files
+    fn apply_git(&mut self, id: usize, status: Result<Vec<git::FileChange>, String>, files: Vec<String>, ahead: u32, pr: Option<git::Pr>) {
+        let changed = status.unwrap_or_default();
+        let changes: Vec<Change> = changed
             .iter()
             .map(|f| Change { path: intern(&f.path), add: f.add, del: f.del, st: match f.status { 'A' => "A", 'D' => "D", _ => "M" } })
             .collect();
-        let staged: HashSet<&'static str> = files.iter().filter(|f| f.staged).map(|f| intern(&f.path)).collect();
+        let staged: HashSet<&'static str> = changed.iter().filter(|f| f.staged).map(|f| intern(&f.path)).collect();
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
             match &pr {
                 Some(p) => {
@@ -442,7 +445,7 @@ impl TakoApp {
         st.staged = staged;
         st.done.clear();
         st.ahead = ahead;
-        self.right.real.insert(id, RealGit { changes, pr_url: pr.map(|p| p.url), at: Instant::now(), loading: false });
+        self.right.real.insert(id, RealGit { changes, files, pr_url: pr.map(|p| p.url), at: Instant::now(), loading: false });
     }
 
     /// Called while the right panel shows a real chat: re-reads git every few seconds so edits

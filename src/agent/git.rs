@@ -131,6 +131,19 @@ pub fn status(dir: &Path) -> Result<Vec<FileChange>, String> {
     Ok(files)
 }
 
+/// The worktree's files (tracked plus new ones that aren't ignored), for the Files view.
+/// Capped so a huge repository doesn't flood the panel.
+pub fn files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = git_ok(dir, &["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .map(|s| s.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default();
+    v.retain(|p| dir.join(p).exists());
+    v.sort();
+    v.dedup();
+    v.truncate(5000);
+    v
+}
+
 pub fn stage(dir: &Path, paths: &[&str]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());

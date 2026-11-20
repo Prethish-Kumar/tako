@@ -58,6 +58,19 @@ pub fn setup(app: &mut TakoApp, window: &mut Window, cx: &mut Context<TakoApp>) 
                 }
                 continue;
             }
+            // untilidle:ms — wait (up to ms) for the active real chat's worktree, agent turn
+            // and git actions to finish
+            if let Some(w) = a.strip_prefix("untilidle:") {
+                let max = std::time::Instant::now() + Duration::from_millis(w.parse().unwrap_or(60_000));
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                while std::time::Instant::now() < max {
+                    if this.update(cx, |this, _| this.agent_idle()).unwrap_or(true) {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(200)).await;
+                }
+                continue;
+            }
             if a == "draw" {
                 cx.update(|window, cx| {
                     window.refresh();

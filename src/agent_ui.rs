@@ -497,6 +497,10 @@ impl TakoApp {
             }
             self.toast("Pushing and opening a pull request…", cx);
         }
+        // busy until the action and the refresh after it are done
+        if let Some(r) = self.right.real.get_mut(&id) {
+            r.loading = true;
+        }
         cx.spawn(async move |this, cx| {
             let res: Result<Option<String>, String> = cx
                 .background_executor()
@@ -624,4 +628,89 @@ impl TakoApp {
         })
         .detach();
     }
+}
+
+impl TakoApp {
+    /// Nothing is in flight for the active real chat: no worktree being made, no agent turn,
+    /// no git action or refresh. (`untilidle` in TAKO_ACT scripts waits for this.)
+    pub fn agent_idle(&self) -> bool {
+        let id = self.active;
+        let running = self.threads.iter().find(|t| t.id == id).is_some_and(|t| t.running);
+        let setting_up = self.chat.setup.get(&id).is_some_and(|s| s.done.is_none());
+        let busy = self.chat.live.get(&id).is_some_and(|l| !l.pending.is_empty() || l.session.as_ref().is_some_and(|s| s.busy()));
+        let git = self.right.real.get(&id).is_some_and(|r| r.loading);
+        !running && !setting_up && !busy && !git
+    }
+
+    fn dump_agent(&self, label: &str) {
+        let id = self.active;
+        let Some(t) = self.threads.iter().find(|t| t.id == id) else { return };
+        eprintln!(
+            "AGENT {label}: view={:?} project={} thread={id} real={} path={:?} branch={} running={} pr=#{} {:?}",
+            self.view,
+            self.ctx.project,
+            t.is_real(),
+            t.path,
+            t.branch,
+            t.running,
+            t.pr,
+            t.pr_state
+        );
+        for p in self.projects.iter().filter(|p| p.path.is_some()) {
+            eprintln!("  project {} → {}", p.id, p.path.as_deref().unwrap_or(""));
+        }
+        let blocks = self.chat.live.get(&id).map(|l| l.blocks.clone()).unwrap_or_else(|| self.chat.shown_blocks());
+        for b in &blocks {
+            let line = match b {
+                Block::User { text, .. } => format!("user: {text}"),
+                Block::Text(s) => format!("text: {s}"),
+                Block::Tool { label, body, running, .. } => format!("tool{}: {label} | {}", if *running { " (running)" } else { "" }, body.lines().last().unwrap_or("")),
+                Block::Thinking => "thinking…".into(),
+                Block::Ask { title, answer, .. } => format!("ask: {title} → {answer:?}"),
+            };
+            eprintln!("  {}", line.replace('\n', " ⏎ ").chars().take(200).collect::<String>());
+        }
+        if let Some(r) = self.right.real.get(&id) {
+            let staged = self.right.scm.get(&id).map(|s| s.staged.len()).unwrap_or(0);
+            let files: Vec<String> = r.changes.iter().map(|c| format!("{} {} +{} -{}", c.st, c.path, c.add, c.del)).collect();
+            eprintln!("  git: {} changed, {staged} staged, ahead {}: {files:?} pr_url={:?}", r.changes.len(), self.right.scm.get(&id).map(|s| s.ahead).unwrap_or(0), r.pr_url);
+        }
+    }
+}
+
+/// Scripted actions for real projects and agents (TAKO_ACT "key:value"), used by
+/// scripts/verify-app.sh to drive the app end to end without a window:
+/// `addproject:<folder>`, `access:full|ask|read`, `gitop:stageall`, `gitop:commit:<msg>`,
+/// `gitop:push:<msg>`, `gitop:pr:<msg>`, `agentdump:<label>`. Return true if handled.
+pub fn act(app: &mut TakoApp, k: &str, v: &str, _window: &mut Window, cx: &mut Context<TakoApp>) -> bool {
+    match k {
+        "addproject" => {
+            let path = env::expand_tilde(v);
+            let name = workspace::slug(&path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), 32);
+            app.add_real_project(name, "octo", None, ProjectSource::Folder(v.to_string()), cx);
+        }
+        "access" => {
+            app.ctx.access = match v {
+                "ask" => "ask",
+                "read" => "read",
+                _ => "full",
+            }
+        }
+        "gitop" => {
+            let (op, msg) = v.split_once(':').unwrap_or((v, ""));
+            let then = match op {
+                "push" => Mode::Push,
+                "pr" => Mode::Pr,
+                _ => Mode::Commit,
+            };
+            if op == "stageall" {
+                app.real_op(GitOp::StageAll, cx);
+            } else {
+                app.real_op(GitOp::Commit { message: msg.to_string(), then }, cx);
+            }
+        }
+        "agentdump" => app.dump_agent(v),
+        _ => return false,
+    }
+    true
 }

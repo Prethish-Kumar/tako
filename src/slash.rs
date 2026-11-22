@@ -141,7 +141,7 @@ impl TakoApp {
     }
 
     /// The menu, laid out above the composer card (its parent must be `relative`).
-    pub fn render_slash_menu(&mut self, home: bool, items: Vec<Command>, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_slash_menu(&mut self, home: bool, items: Vec<Command>, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.t();
         let sel = self.chat.slash_sel.min(items.len().saturating_sub(1));
         let n = items.len();
@@ -205,5 +205,6 @@ impl TakoApp {
                     })
                     .child(div().px(px(14.)).py(px(7.)).border_t_1().border_color(t.border).text_size(px(11.5)).text_color(t.text_3).child(foot)),
             )
+            .into_any_element()
     }
 }

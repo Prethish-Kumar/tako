@@ -112,10 +112,28 @@ pub struct Subagent {
 }
 
 /// What a session reports. Text and thoughts arrive as deltas to append.
+/// A slash command the agent advertises. Sent as a plain prompt: "/name args".
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Command {
+    pub name: String,
+    pub description: String,
+    /// What goes after the name, e.g. "[on|off|status]"; empty when it takes nothing.
+    pub hint: String,
+}
+
+impl Command {
+    /// Skills come through as "skill:name".
+    pub fn is_skill(&self) -> bool {
+        self.name.starts_with("skill:")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// The session exists; prompts sent before this were queued and are now on their way.
     Ready { agent: String },
+    /// The slash commands (and skills) the agent accepts as "/name args" prompts.
+    Commands(Vec<Command>),
     Text(String),
     Thought(String),
     ToolStart { id: String, title: String, kind: String },

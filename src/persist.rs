@@ -33,6 +33,8 @@ pub struct Saved {
     pub project_paths: BTreeMap<String, String>,
     /// Chats backed by real worktrees (the demo chats are rebuilt from data.rs every launch).
     pub real_threads: Vec<SavedThread>,
+    /// The agent's slash commands (name, description, hint), for the "/" menu at launch.
+    pub commands: Vec<(String, String, String)>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -129,6 +131,7 @@ impl TakoApp {
                     })
                 })
                 .collect(),
+            commands: self.chat.commands.iter().map(|c| (c.name.clone(), c.description.clone(), c.hint.clone())).collect(),
         }
     }
 
@@ -175,6 +178,7 @@ impl TakoApp {
                 })
                 .collect();
         }
+        self.chat.commands = sv.commands.iter().map(|(name, description, hint)| crate::agent::harness::Command { name: name.clone(), description: description.clone(), hint: hint.clone() }).collect();
         // real chats whose worktree still exists come back (their transcript doesn't, yet)
         for st in &sv.real_threads {
             if !std::path::Path::new(&st.path).is_dir() || self.threads.iter().any(|t| t.path.as_deref() == Some(st.path.as_str())) {

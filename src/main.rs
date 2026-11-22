@@ -2,6 +2,7 @@
 mod agent;
 mod agent_ui;
 mod agents_panel;
+mod slash;
 mod app;
 mod assets;
 mod chat;
@@ -34,6 +35,7 @@ fn main() {
         assets::load_fonts(cx);
         cx.set_global(theme::ThemeState::new());
         app::bind_keys(cx);
+        slash::bind_keys(cx);
 
         let size = size(px(1440.), px(900.));
         let opts = WindowOptions {

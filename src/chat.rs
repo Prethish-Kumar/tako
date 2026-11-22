@@ -112,6 +112,13 @@ pub struct ChatState {
     pub setup: HashMap<usize, Setup>,
     /// Chats with a real agent attached, by thread id.
     pub live: HashMap<usize, crate::agent::feed::Live>,
+    /// The slash commands an agent last advertised (kept between launches), for the "/" menu
+    /// before a chat's own agent has started.
+    pub commands: Vec<crate::agent::harness::Command>,
+    pub slash_sel: usize,
+    /// Esc closed the "/" menu; it reopens once the "/" is deleted.
+    pub slash_closed: bool,
+    pub slash_scroll: ScrollHandle,
 }
 
 /// The "Setting up worktree" strip's state. `label: None` is the demo, which runs on a timer;
@@ -131,7 +138,14 @@ impl ChatState {
     pub fn new(window: &mut Window, cx: &mut Context<TakoApp>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Ask for follow-up changes"));
         cx.subscribe_in(&input, window, |this: &mut TakoApp, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::Change = ev {
+                this.slash_changed(false, cx);
+            }
             if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
+                let i = this.chat.slash_sel;
+                if this.slash_items(false, cx).is_some_and(|v| !v.is_empty()) && this.slash_pick(false, i, true, window, cx) {
+                    return;
+                }
                 this.chat.pending_send = true;
                 this.send(window, cx);
             }
@@ -140,7 +154,14 @@ impl ChatState {
         .detach();
         let home_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Ask anything, @ to mention…"));
         cx.subscribe_in(&home_input, window, |this: &mut TakoApp, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::Change = ev {
+                this.slash_changed(true, cx);
+            }
             if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
+                let i = this.chat.slash_sel;
+                if this.slash_items(true, cx).is_some_and(|v| !v.is_empty()) && this.slash_pick(true, i, true, window, cx) {
+                    return;
+                }
                 this.send(window, cx);
             }
             cx.notify();
@@ -166,6 +187,10 @@ impl ChatState {
             tab_scroll: ScrollHandle::new(),
             setup: HashMap::new(),
             live: HashMap::new(),
+            commands: vec![],
+            slash_sel: 0,
+            slash_closed: false,
+            slash_scroll: ScrollHandle::new(),
             tab_scrolled_to: None,
             pending_send: false,
         }
@@ -861,6 +886,9 @@ impl TakoApp {
         // In the fading ghost, this (outgoing) composer travels the same path as the one gliding
         // into the new page, so the two overlap and the copy simply fades off it.
         let strip = if home || self.nav.ghost { None } else { self.render_wt_setup(window, cx) };
+        let slash = if self.nav.ghost { None } else { self.slash_items(home, cx) };
+        let slash_open = slash.is_some();
+        let menu = slash.map(|items| self.render_slash_menu(home, items, cx));
         let has_strip = strip.is_some();
         let (gx, gy, shown) = if self.nav.ghost { self.nav.ghost_composer_offset(home) } else { self.nav.composer_offset(home) };
         if !shown {
@@ -884,12 +912,10 @@ impl TakoApp {
                             .pr(px(12.))
                             .pb(px(12.))
                             .pl(px(16.))
-                            .child(
-                                div()
-                                    .min_h(px(44.))
-                                    .text_size(px(15.))
-                                    .child(Textarea::new(&input).appearance(false).bordered(false).text_size(px(15.)).p_0()),
-                            )
+                            .child({
+                                let d = div().min_h(px(44.)).text_size(px(15.)).child(Textarea::new(&input).appearance(false).bordered(false).text_size(px(15.)).p_0());
+                                if slash_open { self.slash_keys(d, home, cx) } else { d }
+                            })
                             .child(
                                 div()
                                     .mt(px(10.))
@@ -921,7 +947,7 @@ impl TakoApp {
                             ),
                     )
                     .child(self.render_ctx_chips(window, cx)),
-            ),
+            ).children(menu),
         )
     }
 }

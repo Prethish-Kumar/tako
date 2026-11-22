@@ -38,6 +38,8 @@ pub struct Live {
     plan_card: Option<usize>,
     /// Context used / size and cost of the whole session.
     pub usage: Option<(u64, u64, Option<f64>)>,
+    /// The agent's slash commands, as it last advertised them.
+    pub commands: Vec<super::harness::Command>,
 }
 
 pub enum Signal {
@@ -62,6 +64,7 @@ impl Live {
             card_calls: HashMap::new(),
             plan_card: None,
             usage: None,
+            commands: vec![],
             work: None,
             thought_open: false,
         }
@@ -193,6 +196,7 @@ impl Live {
                 }
             }
             Event::Usage { used, size, cost } => self.usage = Some((used, size, cost)),
+            Event::Commands(c) => self.commands = c,
             Event::Subagents { call, spawned, agents } => {
                 let ids: Vec<String> = agents.iter().map(|a| a.id.clone()).collect();
                 for a in agents {

@@ -303,6 +303,9 @@ impl TakoApp {
                 Signal::None => {}
             }
         }
+        if !l.commands.is_empty() && l.commands != self.chat.commands {
+            self.chat.commands = l.commands.clone();
+        }
         if exited {
             l.session = None;
             l.pumping = false;

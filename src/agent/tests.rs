@@ -58,6 +58,10 @@ for line in sys.stdin:
     elif meth == "session/new":
         assert os.path.isabs(m["params"]["cwd"])
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1"}})
+        update("s1", {"sessionUpdate": "available_commands_update", "availableCommands": [
+            {"name": "compact", "description": "Compact the conversation", "input": {"hint": "[focus]"}},
+            {"name": "skill:debug", "description": "Fix bugs", "input": {"hint": "arguments"}},
+            {"name": "tools", "description": "Show available tools", "input": None}]})
     elif meth == "session/prompt":
         sid = m["params"]["sessionId"]; text = m["params"]["prompt"][0]["text"]
         if "slow" in text:
@@ -141,6 +145,11 @@ fn acp_streams_text_tools_and_edits_files() {
     let ev = collect(&mut s, turn_end);
     assert!(matches!(ev[0], Event::Ready { .. }), "{ev:?}");
     assert!(ev.contains(&Event::Thought("hmm".into())));
+    let cmd = |name: &str, description: &str, hint: &str| super::harness::Command { name: name.into(), description: description.into(), hint: hint.into() };
+    assert!(
+        ev.contains(&Event::Commands(vec![cmd("compact", "Compact the conversation", "[focus]"), cmd("skill:debug", "Fix bugs", "arguments"), cmd("tools", "Show available tools", "")])),
+        "slash commands: {ev:?}"
+    );
     let text: String = ev.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
     assert_eq!(text, "Hello world");
     assert!(ev.contains(&Event::ToolStart { id: "t1".into(), title: "Write hello.txt".into(), kind: "edit".into() }));

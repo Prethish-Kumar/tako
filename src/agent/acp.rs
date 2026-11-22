@@ -8,7 +8,7 @@
 
 use super::{
     env,
-    harness::{Access, AgentSession, Event, Harness, PermissionOption, SessionConfig, SubStatus, SubTool, Subagent, ToolStatus},
+    harness::{Access, AgentSession, Command as SlashCommand, Event, Harness, PermissionOption, SessionConfig, SubStatus, SubTool, Subagent, ToolStatus},
 };
 use serde_json::{Value, json};
 use std::{
@@ -451,6 +451,21 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
         "plan" => {
             let entries = u.get("entries").and_then(Value::as_array).map(|a| a.iter().map(|e| (text(e, "content"), text(e, "status"))).collect()).unwrap_or_default();
             sh.emit(Event::Plan(entries));
+        }
+        "available_commands_update" => {
+            let list = u.get("availableCommands").and_then(Value::as_array).cloned().unwrap_or_default();
+            let cmds = list
+                .iter()
+                .filter_map(|c| {
+                    let name = c.get("name").and_then(Value::as_str)?.trim().trim_start_matches('/').to_string();
+                    (!name.is_empty()).then(|| SlashCommand {
+                        name,
+                        description: text(c, "description"),
+                        hint: c.get("input").and_then(|i| i.get("hint")).and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                    })
+                })
+                .collect();
+            sh.emit(Event::Commands(cmds));
         }
         "usage_update" => {
             let cost = u.get("cost").and_then(|c| c.get("amount").and_then(Value::as_f64).or(c.as_f64()));

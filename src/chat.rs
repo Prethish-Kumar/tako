@@ -938,7 +938,12 @@ impl TakoApp {
                                         d.child(
                                             div()
                                                 .id("slash-token")
+                                                // The pill is shorter than the input's first line; center it
+                                                // on that line so it sits inline with the text (not riding high).
                                                 .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .h(px(32.))
                                                 .child(crate::slash::command_chip(&c.name, t))
                                                 .tooltip({
                                                     let tip = if c.hint.is_empty() || c.is_skill() { c.description.clone() } else { format!("{} — {}", c.description, c.hint) };

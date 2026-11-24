@@ -272,19 +272,44 @@ impl TakoApp {
             .py(px(7.))
             .text_size(px(13.))
             .overflow_hidden()
-            .child(chip("access").child(icon(a.icon, 14., t.text_2)).child(a.name))
+            // Access · machine · project · branch share the left space and ellipsize as it
+            // runs out (machine/branch matter mostly when starting a chat); the model chip is
+            // pinned on the right so it never scrolls off.
             .child(
-                chip("env")
-                    .child(icon(e.icon, 14., t.text_2))
-                    .child(e.short.unwrap_or(e.name))
-                    .when(self.ctx.vm_boot, |d| d.child(spinner("vm-boot", 12., t.text_3)))
-                    .when(!self.ctx.vm_boot && e.vm, |d| d.child(div().size(px(6.)).rounded_full().bg(t.green))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(chip("access").child(icon(a.icon, 14., t.text_2)).child(a.name))
+                    .child(
+                        chip("env")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .child(icon(e.icon, 14., t.text_2))
+                            .child(div().min_w_0().truncate().child(e.short.unwrap_or(e.name)))
+                            .when(self.ctx.vm_boot, |d| d.child(spinner("vm-boot", 12., t.text_3)))
+                            .when(!self.ctx.vm_boot && e.vm, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.green))),
+                    )
+                    .child(sep())
+                    .child(
+                        chip("project")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .when_some(p.clone(), |d, p| d.child(pix(p.icon, 14.)))
+                            .child(div().min_w_0().truncate().child(p.map(|p| p.name.to_string()).unwrap_or(pid))),
+                    )
+                    .child(sep())
+                    .child(
+                        chip("branch")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .child(icon("branch", 14., t.text_2))
+                            .child(div().min_w_0().truncate().child(branch)),
+                    ),
             )
-            .child(sep())
-            .child(chip("project").when_some(p.clone(), |d, p| d.child(pix(p.icon, 14.))).child(p.map(|p| p.name.to_string()).unwrap_or(pid)))
-            .child(sep())
-            .child(chip("branch").child(icon("branch", 14., t.text_2)).child(div().whitespace_nowrap().child(branch)))
-            .child(div().flex_1().min_w(px(8.)))
             .child(
                 chip("model")
                     .child(icon("spark", 14., t.accent))

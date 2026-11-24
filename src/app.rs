@@ -262,6 +262,17 @@ impl TakoApp {
                 }
             }
             "newtab" => self.open_tab(crate::chat::TabKind::NewTab, "New Tab", cx),
+            "slash" => {
+                let home = self.view == View::Home;
+                let name = if v.is_empty() { "skill:debug".to_string() } else { v.to_string() };
+                *self.slash_token(home) = Some(crate::agent::harness::Command { name, description: String::new(), hint: String::new() });
+            }
+            "type" => {
+                let inp = if self.view == View::Home { self.home_input() } else { self.chat.input.clone() };
+                inp.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
+            }
+            "branch" => self.ctx.branch = v.to_string(),
+            "project" => self.ctx.project = v.to_string(),
             "nosidebar" => self.sidebar_open = false,
             "dump" => {
                 let tab = self.chat.tabs.iter().find(|t| t.id == self.chat.active_tab).map(|t| t.name.clone()).unwrap_or_default();

@@ -368,6 +368,13 @@ fn projects_worktrees_and_git() {
     assert!(!git::git(&repo.root, &["worktree", "list"]).unwrap().contains("fix-the-login-bug"));
     assert_eq!(workspace::slug("  Hello, World! ", 32), "hello-world");
     assert_eq!(workspace::slug("!!!", 32), "task");
+    // random worktree names are already valid branch / folder names
+    let names: std::collections::HashSet<String> = (0..50).map(|_| workspace::random_name()).collect();
+    for n in &names {
+        assert_eq!(&workspace::slug(n, 32), n);
+        assert_eq!(n.split('-').count(), 2, "{n}");
+    }
+    assert!(names.len() > 25, "names barely vary: {names:?}");
 }
 
 #[test]

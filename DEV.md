@@ -62,8 +62,9 @@ Demo projects/chats (no path on disk) stay scripted. Projects added through **Ne
 (open a folder, clone, or start from scratch) are real repositories, and a prompt from Home on
 one of them:
 1. fetches `origin/<default branch>` and creates a git worktree from it at
-   `~/.tako/worktrees/<project>/<name>` on a new branch `<project>/<name>` (no upstream; the first
-   push makes one). `omp worktree add` builds it as a copy-on-write clone of the main checkout and
+   `~/.tako/worktrees/<project>/<name>` on a new branch `<project>/<name>`, where `<name>` is random
+   (`swift-narwhal`); the chat's title comes from its first message. The branch has no upstream
+   until its first push. `omp worktree add` builds it as a copy-on-write clone of the main checkout and
    rewrites only the files that differ, so it costs almost no disk and ignored folders
    (`node_modules`, build caches) come along warm; omp's `worktree.clone = false` turns that off.
    Edits in the main checkout don't travel; its untracked `.env` files are copied in. Without omp

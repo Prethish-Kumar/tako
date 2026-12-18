@@ -110,6 +110,8 @@ impl TakoApp {
         let _ = window;
         let project = self.ctx.project.clone();
         let id = self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        // the worktree and branch get a random name; the chat is titled by its first message
+        let name = workspace::random_name();
         self.threads.insert(
             0,
             Thread {
@@ -118,7 +120,7 @@ impl TakoApp {
                 repo: project.clone(),
                 pr: 0,
                 pr_state: PrState::Draft,
-                branch: format!("{}/{}", workspace::slug(&project, 24), workspace::slug(&text, 32)),
+                branch: format!("{}/{name}", workspace::slug(&project, 24)),
                 running: true,
                 unread: false,
                 ago_min: 0,
@@ -144,7 +146,7 @@ impl TakoApp {
         let (tx, rx) = mpsc::channel::<SetupMsg>();
         std::thread::spawn(move || {
             let res = workspace::open_repo(Path::new(&repo_root)).and_then(|repo| {
-                workspace::create_worktree(&repo, &project, &text, |s| {
+                workspace::create_worktree(&repo, &project, &name, |s| {
                     let _ = tx.send(SetupMsg::Step(s));
                 })
             });

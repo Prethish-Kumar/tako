@@ -107,6 +107,27 @@ pub fn worktrees_root() -> PathBuf {
     env::home().join(".tako").join("worktrees")
 }
 
+const ADJECTIVES: &[&str] = &[
+    "amber", "brave", "bright", "calm", "clever", "coral", "cosmic", "crisp", "deep", "eager", "fizzy", "gentle", "glowing", "golden", "happy", "hidden", "jolly", "lucky", "mellow", "misty",
+    "nimble", "quiet", "rapid", "rosy", "salty", "shiny", "silent", "silver", "sleepy", "snappy", "sunny", "swift", "tidal", "tiny", "violet", "wavy", "wild", "witty", "zesty", "zippy",
+];
+const CREATURES: &[&str] = &[
+    "anemone", "angelfish", "barnacle", "beluga", "clam", "cod", "crab", "cuttlefish", "dolphin", "eel", "flounder", "grouper", "guppy", "halibut", "jellyfish", "krill", "lobster", "manatee",
+    "marlin", "minnow", "narwhal", "nautilus", "orca", "otter", "oyster", "pufferfish", "remora", "seahorse", "seal", "shrimp", "snail", "squid", "starfish", "stingray", "sturgeon", "tuna", "urchin",
+    "walrus", "whale", "wrasse",
+];
+
+/// A random two-word name for a chat's worktree and branch ("swift-narwhal"). `create_worktree`
+/// adds "-2", "-3"… if it's taken.
+pub fn random_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState is seeded randomly per process and advances per call: no rand crate needed
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let n = h.finish() as usize;
+    format!("{}-{}", ADJECTIVES[n % ADJECTIVES.len()], CREATURES[(n / ADJECTIVES.len()) % CREATURES.len()])
+}
+
 /// A short lowercase slug for branch and folder names.
 pub fn slug(text: &str, max: usize) -> String {
     let s: String = text.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();

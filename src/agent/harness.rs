@@ -9,7 +9,11 @@
 //! Adding an agent that speaks ACP is one `AcpHarness` entry in `registry()`. An agent with its
 //! own protocol implements `Harness` + `AgentSession` itself and maps its frames onto `Event`.
 
-use super::{acp::AcpHarness, env};
+use super::{
+    acp::{self, AcpHarness},
+    env,
+};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// How much the agent may do without asking (the composer's access chip).
@@ -39,7 +43,8 @@ impl Access {
 pub struct SessionConfig {
     /// Absolute path the agent works in (the chat's worktree).
     pub cwd: PathBuf,
-    /// The model as omp names it ("anthropic/claude-opus-5-5"); None keeps omp's default.
+    /// The model in the harness's own terms: omp's selector ("anthropic/claude-opus-5-5"), or
+    /// a Claude Code alias ("opus"). None keeps the agent's default.
     pub model: Option<String>,
     /// The composer's effort ("Low" … "Max").
     pub effort: Option<String>,
@@ -191,17 +196,74 @@ pub static OMP: AcpHarness = AcpHarness {
     name: "omp",
     program: "omp",
     args: &["acp"],
+    fallback: None,
     extra_args: omp_args,
+    env: acp::none,
+    config_options: acp::none,
     install_hint: "Install omp from omp.sh, then run `omp` in a terminal and sign in with /login.",
+    login_hint: "run `omp` in a terminal and use /login",
 };
 
-// Next up, each one entry once their adapters are installed:
-// pub static CLAUDE: AcpHarness = AcpHarness { id: "claude", name: "Claude Code", program: "claude-code-acp", args: &[], … };
+/// The npm package of Claude Code's ACP adapter.
+pub const CLAUDE_ACP_PACKAGE: &str = "@agentclientprotocol/claude-agent-acp";
+
+/// Claude Code, through its ACP adapter (`claude-agent-acp`). The adapter runs the Claude Code
+/// that ships with it, signed in with the same account as the `claude` command.
+pub static CLAUDE: AcpHarness = AcpHarness {
+    id: "claude",
+    name: "Claude Code",
+    program: "claude-agent-acp",
+    args: &[],
+    fallback: Some(claude_via_npx),
+    extra_args: acp::none,
+    env: claude_env,
+    config_options: claude_options,
+    install_hint: "Install Claude Code (claude.com/claude-code), run `claude` in a terminal and sign in. Tako starts it through its ACP adapter: `npm i -g @agentclientprotocol/claude-agent-acp` (or it's fetched with npx on first use).",
+    login_hint: "run `claude` in a terminal and use /login",
+};
+
+// Next up, one entry once its adapter is installed:
 // pub static CODEX: AcpHarness = AcpHarness { id: "codex", name: "Codex", program: "codex-acp", args: &[], … };
 
 /// Every agent tako knows about, in order of preference.
 pub fn registry() -> Vec<&'static dyn Harness> {
-    vec![&OMP]
+    vec![&OMP, &CLAUDE]
+}
+
+/// Claude Code's models, as the aliases it accepts in `ANTHROPIC_MODEL`: (alias, name, what
+/// it's for). "" is Claude Code's own default (from its settings).
+pub const CLAUDE_MODELS: &[(&str, &str, &str)] = &[
+    ("", "Default", "Claude Code's own pick, from its settings"),
+    ("opus", "Opus", "Most capable · best for large changes"),
+    ("sonnet", "Sonnet", "Fast and strong · everyday work"),
+    ("haiku", "Haiku", "Fastest · small edits and questions"),
+];
+
+/// Without the adapter installed, fetch it with npx, as long as Claude Code itself is there
+/// (so having Node alone doesn't make Claude Code look installed).
+fn claude_via_npx() -> Option<(PathBuf, Vec<String>)> {
+    env::which("claude")?;
+    Some((env::which("npx")?, vec!["-y".into(), CLAUDE_ACP_PACKAGE.into()]))
+}
+
+/// The adapter takes the model from `ANTHROPIC_MODEL`, like the `claude` command.
+fn claude_env(cfg: &SessionConfig) -> Vec<(String, String)> {
+    cfg.model.iter().filter(|m| !m.is_empty()).map(|m| ("ANTHROPIC_MODEL".to_string(), m.clone())).collect()
+}
+
+/// Effort and permission mode as the session's initial config options. Values a model or
+/// account doesn't offer are skipped by the adapter, which then keeps its default.
+fn claude_options(cfg: &SessionConfig) -> Vec<Value> {
+    let mode = match cfg.access {
+        Access::Full => "bypassPermissions",
+        // edits and commands ask (Ask shows them to the user, ReadOnly refuses them)
+        Access::Ask | Access::ReadOnly => "default",
+    };
+    let mut o = vec![json!({ "configId": "mode", "value": mode })];
+    if let Some(e) = cfg.effort.as_deref().and_then(omp_thinking) {
+        o.push(json!({ "configId": "effort", "value": e }));
+    }
+    o
 }
 
 pub fn find(id: &str) -> Option<&'static dyn Harness> {

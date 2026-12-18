@@ -320,6 +320,8 @@ impl TakoApp {
                 let k: &'static str = match v { "access" => "access", "env" => "env", "project" => "project", "branch" => "branch", _ => "model" };
                 self.open_ctx(k, window, cx);
             }
+            // the agent new chats run ("omp" / "claude")
+            "agent" => self.ctx_set("agent", v.to_string(), cx),
             "toast" => self.toast(v.to_string(), cx),
             "select" => {
                 self.set_sel_mode(true, cx);
@@ -354,6 +356,7 @@ impl TakoApp {
             unread: false,
             ago_min: 0,
             path: None,
+            agent: String::new(),
         });
         self.threads.iter().find(|t| t.id == self.active).or(self.threads.first()).unwrap_or(&NONE)
     }

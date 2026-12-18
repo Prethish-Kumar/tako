@@ -2,7 +2,13 @@
 //! opening a popover menu (port of the mock's COMPOSER CONTEXT), plus the
 //! app-wide toast.
 
-use crate::{app::{TakoApp, View}, pix::pix, theme::ActiveTheme, ui::*};
+use crate::{
+    agent::harness::{self, CLAUDE_MODELS},
+    app::{TakoApp, View},
+    pix::pix,
+    theme::ActiveTheme,
+    ui::*,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
@@ -70,6 +76,10 @@ pub struct CtxState {
     pub branch: String,
     /// The picked model's omp selector ("anthropic/claude-opus-5-5"); empty = omp's default.
     pub model: String,
+    /// The harness new chats run ("omp", "claude"); empty = the first one installed.
+    pub agent: String,
+    /// The Claude Code model alias for new Claude chats ("opus"); empty = Claude Code's default.
+    pub claude_model: String,
     pub effort: &'static str,
     pub open: Option<&'static str>,
     pub opened_at: Instant,
@@ -86,6 +96,8 @@ impl CtxState {
             project: String::new(),
             branch: "main".into(),
             model: String::new(),
+            agent: String::new(),
+            claude_model: String::new(),
             effort: "High",
             open: None,
             opened_at: Instant::now(),
@@ -179,7 +191,22 @@ impl TakoApp {
     pub fn ctx_set(&mut self, k: &str, v: String, cx: &mut Context<Self>) {
         match k {
             "access" => self.ctx.access = ACCESS.iter().find(|a| a.id == v).map(|a| a.id).unwrap_or("full"),
+            "model" if self.agent_id() == "claude" => {
+                if CLAUDE_MODELS.iter().any(|m| m.0 == v) {
+                    self.ctx.claude_model = v;
+                }
+            }
             "model" => self.ctx.model = v,
+            "agent" => {
+                if let Some(h) = harness::find(&v) {
+                    self.ctx.agent = h.id().to_string();
+                    if h.id() == "omp" {
+                        self.refresh_models(cx);
+                    }
+                }
+                cx.notify();
+                return; // like effort, picking the agent keeps the menu open
+            }
             "effort" => {
                 self.ctx.effort = EFFORT.iter().find(|e| **e == v).copied().unwrap_or("High");
                 cx.notify();
@@ -327,6 +354,43 @@ impl TakoApp {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.model_label()))
                     .child(div().text_color(t.text_3).child(self.ctx.effort)),
             )
+    }
+
+    /// A segmented control: label → ctx key value, for the model menu's agent and effort rows.
+    fn segment(&self, items: Vec<(SharedString, String, String, bool, bool)>, key: &'static str, cx: &mut Context<Self>) -> Div {
+        let t = cx.t();
+        div().flex().gap(px(2.)).p(px(3.)).mt(px(2.)).mx(px(6.)).mb(px(6.)).rounded(px(8.)).bg(t.surface).children(items.into_iter().map(|(id, label, value, on, dim)| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .justify_center()
+                .p(px(6.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .text_color(if on { t.text } else { t.text_3 })
+                .when(on, |d| d.bg(t.surface_active))
+                .when(dim && !on, |d| d.opacity(0.55))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.ctx_set(key, value.clone(), cx)))
+        }))
+    }
+
+    fn menu_head(s: &str, cx: &App) -> Div {
+        let t = cx.t();
+        div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_3).pt(px(10.)).px(px(10.)).pb(px(4.)).child(tracked(&s.to_uppercase(), 11., 0.06))
+    }
+
+    /// Which agent new chats run (omp / Claude Code); agents that aren't installed are dimmed.
+    fn render_agent_pick(&self, cx: &mut Context<Self>) -> Div {
+        let cur = self.agent_id();
+        let items = harness::registry().into_iter().map(|h| (SharedString::from(format!("ag-{}", h.id())), h.name().to_string(), h.id().to_string(), h.id() == cur, h.program().is_none())).collect();
+        div().child(Self::menu_head("Agent", cx)).child(self.segment(items, "agent", cx))
+    }
+
+    fn render_effort_pick(&self, cx: &mut Context<Self>) -> Div {
+        let items = EFFORT.iter().map(|e| (SharedString::from(format!("ef-{e}")), e.to_string(), e.to_string(), self.ctx.effort == *e, false)).collect();
+        div().child(Self::menu_head("Effort", cx)).child(self.segment(items, "effort", cx))
     }
 
     /// The open context popover (above the chip strip), or None.
@@ -480,7 +544,50 @@ impl TakoApp {
                 }
                 body = body.child(list);
             }
+            _ if self.agent_id() == "claude" => {
+                body = body.child(self.render_agent_pick(cx));
+                let h = harness::find("claude");
+                if h.is_some_and(|h| h.program().is_none()) {
+                    body = body.child(div().px(px(10.)).py(px(8.)).text_size(px(12.)).text_color(t.text_3).child(h.map(|h| h.install_hint()).unwrap_or("")));
+                }
+                body = body.child(head("Model"));
+                for (alias, name, sub) in CLAUDE_MODELS {
+                    let on = self.ctx.claude_model == *alias;
+                    body = body.child(
+                        row(SharedString::from(format!("cm-{name}")), on, false)
+                            .child(icon("spark", 16., t.accent))
+                            .child(txt((*name).into_any_element(), Some((*sub).into())))
+                            .children(check(on))
+                            .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("model", (*alias).into(), cx))),
+                    );
+                }
+                body = body.child(self.render_effort_pick(cx));
+                body = body.child(
+                    foot().child(
+                        div()
+                            .id("cm-signin")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .text_size(px(12.5))
+                            .text_color(t.text_2)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.text))
+                            .child(icon("term", 13., t.text_2))
+                            .child("Sign in to Claude Code…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ctx.open = None;
+                                this.run_in_terminal("claude", "claude /login", window, cx);
+                            })),
+                    ),
+                );
+            }
             _ => {
+                body = body.child(self.render_agent_pick(cx));
                 if let Some(qe) = &self.ctx.query {
                     body = body.child(search(qe));
                 }
@@ -529,7 +636,7 @@ impl TakoApp {
                 let cur = self.model_selector().map(str::to_string);
                 // a fixed height: filtering mustn't resize the popover (it would flip above/below
                 // the chip under the pointer); keeps the footer inside its 460px too
-                let mut list = div().id("model-list").flex().flex_col().h(px(230.)).overflow_y_scroll();
+                let mut list = div().id("model-list").flex().flex_col().h(px(168.)).overflow_y_scroll();
                 let mut provider = "";
                 let mut n = 0;
                 for m in self.model_matches(&q) {
@@ -570,21 +677,7 @@ impl TakoApp {
                     Some("No models".to_string())
                 };
                 body = body.child(list.when_some(empty, |d, s| d.child(div().px(px(10.)).py(px(10.)).text_size(px(12.5)).text_color(t.text_3).child(s))));
-                body = body.child(head("Effort")).child(div().flex().gap(px(2.)).p(px(3.)).mt(px(2.)).mx(px(6.)).mb(px(6.)).rounded(px(8.)).bg(t.surface).children(EFFORT.iter().map(|e| {
-                    let on = self.ctx.effort == *e;
-                    div()
-                        .id(SharedString::from(format!("ef-{e}")))
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .p(px(6.))
-                        .rounded(px(6.))
-                        .text_size(px(12.5))
-                        .text_color(if on { t.text } else { t.text_3 })
-                        .when(on, |d| d.bg(t.surface_active))
-                        .child(*e)
-                        .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("effort", (*e).into(), cx)))
-                })));
+                body = body.child(self.render_effort_pick(cx));
                 body = body.child(
                     div().flex().gap(px(4.)).border_t_1().border_color(t.border).mt(px(6.)).pt(px(6.)).child(
                         div()

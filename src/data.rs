@@ -22,6 +22,8 @@ pub struct Thread {
     pub ago_min: u32,
     /// The chat's real git worktree on disk. `None` for the built-in demo chats.
     pub path: Option<String>,
+    /// The harness id of the agent this chat runs ("omp", "claude"); "" = the current pick.
+    pub agent: String,
 }
 
 impl Thread {

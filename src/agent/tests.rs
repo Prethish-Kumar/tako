@@ -416,23 +416,35 @@ fn feed_builds_transcript_from_events() {
 #[test]
 #[ignore]
 fn omp_edits_a_file_in_a_worktree() {
-    use super::harness::{Harness, OMP};
-    let exe = OMP.program().expect("omp isn't installed (or not on PATH); set TAKO_OMP=/path/to/omp");
-    println!("omp: {}", exe.display());
+    edits_a_file_in_a_worktree(&super::harness::OMP, "omp", None);
+}
 
-    let root = tmp("omp-e2e").join("e2e-demo");
+/// `cargo test claude_edits_a_file -- --ignored --nocapture`: Claude Code through its ACP adapter
+/// (installed, or fetched with npx), signed in as `claude` is. Uses Haiku to keep it cheap.
+#[test]
+#[ignore]
+fn claude_edits_a_file_in_a_worktree() {
+    edits_a_file_in_a_worktree(&super::harness::CLAUDE, "claude", Some("haiku"));
+}
+
+fn edits_a_file_in_a_worktree(h: &super::acp::AcpHarness, who: &str, model: Option<&str>) {
+    use super::harness::Harness;
+    let exe = h.program().unwrap_or_else(|| panic!("{} isn't installed (or not on PATH). {}", h.name(), h.install_hint()));
+    println!("{who}: {}", exe.display());
+
+    let root = tmp(&format!("{who}-e2e")).join("e2e-demo");
     let repo = workspace::init_repo(&root).unwrap();
     identity(&repo.root);
     sh(&repo.root, "printf 'Demo\\n' > README.md && git add -A && git commit -qm readme");
-    let wt = workspace::create_worktree(&repo, "e2e-demo", "omp end to end check", |s| println!("setup: {s:?}")).unwrap();
+    let wt = workspace::create_worktree(&repo, "e2e-demo", &format!("{who} end to end check"), |s| println!("setup: {s:?}")).unwrap();
     println!("worktree: {} on {}", wt.path.display(), wt.branch);
 
-    let cfg = SessionConfig { cwd: wt.path.clone(), model: None, effort: None, access: Access::Full };
-    let mut s = OMP.start(&cfg).unwrap();
-    s.prompt("Create a file named hello.txt in the current directory containing exactly the line: hello from omp. Then append a second line to README.md that says: Edited by omp. Do not touch any other files and do not commit.");
+    let cfg = SessionConfig { cwd: wt.path.clone(), model: model.map(str::to_string), effort: None, access: Access::Full };
+    let mut s = h.start(&cfg).unwrap();
+    s.prompt(&format!("Create a file named hello.txt in the current directory containing exactly the line: hello from {who}. Then append a second line to README.md that says: Edited by {who}. Do not touch any other files and do not commit."));
     let t = Instant::now();
     let mut all = vec![];
-    while t.elapsed() < Duration::from_secs(300) {
+    while t.elapsed() < Duration::from_secs(420) {
         let ev = s.poll();
         for e in &ev {
             match e {
@@ -447,13 +459,13 @@ fn omp_edits_a_file_in_a_worktree() {
         std::thread::sleep(Duration::from_millis(50));
     }
     println!();
-    assert!(all.iter().any(|e| matches!(e, Event::Ready { .. })), "omp never opened a session: {all:?}");
+    assert!(all.iter().any(|e| matches!(e, Event::Ready { .. })), "{who} never opened a session: {all:?}");
     assert!(all.iter().any(|e| matches!(e, Event::TurnEnd { reason } if reason == "end_turn")), "the turn didn't finish: {all:?}");
 
-    let hello = fs::read_to_string(wt.path.join("hello.txt")).expect("omp didn't create hello.txt");
-    assert_eq!(hello.trim(), "hello from omp");
+    let hello = fs::read_to_string(wt.path.join("hello.txt")).unwrap_or_else(|_| panic!("{who} didn't create hello.txt"));
+    assert_eq!(hello.trim(), format!("hello from {who}"));
     let readme = fs::read_to_string(wt.path.join("README.md")).unwrap();
-    assert!(readme.contains("Edited by omp"), "README.md: {readme}");
+    assert!(readme.contains(&format!("Edited by {who}")), "README.md: {readme}");
     // the main checkout is untouched: the edit happened in the worktree
     assert!(!repo.root.join("hello.txt").exists());
 
@@ -462,13 +474,13 @@ fn omp_edits_a_file_in_a_worktree() {
     assert!(st.iter().any(|f| f.path == "hello.txt" && f.status == 'A'));
     assert!(st.iter().any(|f| f.path == "README.md" && f.status == 'M' && f.add >= 1));
     git::stage_all(&wt.path).unwrap();
-    let sha = git::commit(&wt.path, "omp end to end check").unwrap();
+    let sha = git::commit(&wt.path, &format!("{who} end to end check")).unwrap();
     println!("committed {sha} on {}", wt.branch);
     assert!(git::status(&wt.path).unwrap().is_empty());
 
     drop(s);
     workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).ok();
-    println!("OMP END TO END: PASS");
+    println!("{} END TO END: PASS", who.to_uppercase());
 }
 
 #[test]
@@ -543,6 +555,12 @@ fn acp_plan_usage_and_tool_labels() {
     assert_eq!(label(Some("web_search"), "web_search: q", &json!({"query": "elysia docs"})), "Search the web: elysia docs");
     assert_eq!(label(Some("bash"), "$ ls", &json!({"command": "ls -la\npwd"})), "$ ls -la");
     assert_eq!(label(None, "Write hello.txt\nmore", &json!({})), "Write hello.txt");
+    // Claude Code's file tools take `file_path`; its command output comes fenced
+    assert_eq!(label(Some("read"), "Read", &json!({"file_path": "src/main.rs"})), "Read src/main.rs");
+    use super::acp::unfence_for_test as unfence;
+    assert_eq!(unfence("```console\nok\n```\n"), "ok");
+    assert_eq!(unfence("```\na\nb\n```"), "a\nb");
+    assert_eq!(unfence("plain ``` text"), "plain ``` text");
 
     use super::feed::Live;
     use crate::data::{AgentStatus, Block};
@@ -581,4 +599,62 @@ fn feed_folds_reasoning_and_tools_into_one_work_row() {
     let Block::Work { steps, open: false, .. } = &l.blocks[1] else { panic!("{:?}", l.blocks[1]) };
     assert!(steps.iter().all(|s| !s.running), "closing a row stops its spinners");
     assert_eq!(l.blocks[2], Block::Text("Done.".into()));
+}
+
+#[test]
+fn claude_harness_settings() {
+    use super::harness::{CLAUDE, CLAUDE_MODELS, find, registry};
+    use serde_json::json;
+    assert_eq!(registry().iter().map(|h| h.id()).collect::<Vec<_>>(), ["omp", "claude"]);
+    assert_eq!(find("claude").map(|h| h.name()), Some("Claude Code"));
+    let cfg = SessionConfig { cwd: "/tmp".into(), model: Some("opus".into()), effort: Some("Max".into()), access: Access::Full };
+    assert!((CLAUDE.extra_args)(&cfg).is_empty());
+    assert_eq!((CLAUDE.env)(&cfg), [("ANTHROPIC_MODEL".to_string(), "opus".to_string())]);
+    assert_eq!((CLAUDE.config_options)(&cfg), [json!({"configId": "mode", "value": "bypassPermissions"}), json!({"configId": "effort", "value": "max"})]);
+    // Claude Code's default model: no ANTHROPIC_MODEL; asking access keeps the default mode
+    let cfg = SessionConfig { model: None, effort: None, access: Access::Ask, ..cfg };
+    assert!((CLAUDE.env)(&cfg).is_empty());
+    assert_eq!((CLAUDE.config_options)(&cfg), [json!({"configId": "mode", "value": "default"})]);
+    assert_eq!(CLAUDE_MODELS[0].0, "", "the first entry is Claude Code's default");
+}
+
+/// An agent that answers its first prompt with what it was started with (config options and
+/// ANTHROPIC_MODEL) and a tool call named the way Claude Code's adapter names them.
+const ECHO_AGENT: &str = r###"
+import json, os, sys
+opts = None
+def send(m):
+    sys.stdout.write(json.dumps(m) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    m = json.loads(line); meth = m.get("method"); mid = m.get("id"); p = m.get("params", {})
+    if meth == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+    elif meth == "session/new":
+        opts = p.get("configOptions")
+        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s"}})
+    elif meth == "session/prompt":
+        u = lambda x: send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": x}})
+        u({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps([opts, os.environ.get("ANTHROPIC_MODEL")])}})
+        u({"sessionUpdate": "tool_call", "toolCallId": "r", "title": "Read", "kind": "read", "status": "pending",
+           "rawInput": {"file_path": "src/main.rs"}, "_meta": {"claudeCode": {"toolName": "Read"}}})
+        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+"###;
+
+#[test]
+fn acp_sends_config_options_env_and_reads_claude_tool_names() {
+    use super::acp::{AcpOptions, AcpSession};
+    use serde_json::json;
+    let dir = tmp("acp-claude");
+    let script = dir.join("echo_agent.py");
+    fs::write(&script, ECHO_AGENT).unwrap();
+    let cfg = SessionConfig { cwd: dir.clone(), model: Some("sonnet".into()), effort: Some("Low".into()), access: Access::Ask };
+    let opts = AcpOptions { env: (super::harness::CLAUDE.env)(&cfg), config_options: (super::harness::CLAUDE.config_options)(&cfg), login_hint: String::new() };
+    let python = super::env::which("python3").expect("python3");
+    let mut s: Box<dyn AgentSession> = Box::new(AcpSession::spawn_with("echo", &python, &[script.display().to_string()], &cfg, opts).unwrap());
+    s.prompt("hi");
+    let ev = collect(&mut s, turn_end);
+    let text: String = ev.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.clone()) } else { None }).collect();
+    let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(got, json!([[{"configId": "mode", "value": "default"}, {"configId": "effort", "value": "low"}], "sonnet"]));
+    assert!(ev.iter().any(|e| matches!(e, Event::ToolStart { title, kind, .. } if title == "Read src/main.rs" && kind == "read")), "{ev:?}");
 }

@@ -123,8 +123,15 @@ impl TakoApp {
         Some(self.ctx.model.as_str()).filter(|m| !m.is_empty()).or(self.accounts.default_model.as_deref())
     }
 
-    /// The model chip's text: its catalog name ("Claude Opus 5.5"), else the id.
+    /// The model chip's text: its catalog name ("Claude Opus 5.5"), else the id. For Claude
+    /// Code: "Claude Code", or "Claude Code · Opus" with a model picked.
     pub fn model_label(&self) -> String {
+        if self.agent_id() == "claude" {
+            return match crate::agent::harness::CLAUDE_MODELS.iter().find(|m| m.0 == self.ctx.claude_model && !m.0.is_empty()) {
+                Some(m) => format!("Claude Code · {}", m.1),
+                None => "Claude Code".into(),
+            };
+        }
         let Some(sel) = self.model_selector() else { return "Default model".into() };
         match self.accounts.models.iter().find(|m| m.selector == sel) {
             Some(m) => m.name.clone(),

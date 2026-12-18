@@ -11,7 +11,7 @@ use crate::{
     agent::{
         env, git,
         feed::{Live, Signal},
-        harness::{self, Access, SessionConfig},
+        harness::{self, Access, Harness, SessionConfig},
         workspace,
     },
     app::{TakoApp, View},
@@ -88,10 +88,26 @@ impl TakoApp {
         self.threads.iter().find(|t| t.id == id).and_then(|t| t.path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
-    fn session_config(&self, cwd: PathBuf) -> SessionConfig {
-        // empty: omp's own default
-        let model = Some(self.ctx.model.clone()).filter(|m| !m.is_empty());
+    fn session_config(&self, cwd: PathBuf, agent: &str) -> SessionConfig {
+        // empty: the agent's own default
+        let model = if agent == "claude" { &self.ctx.claude_model } else { &self.ctx.model };
+        let model = Some(model.clone()).filter(|m| !m.is_empty());
         SessionConfig { cwd, model, effort: Some(self.ctx.effort.to_string()), access: Access::from_id(self.ctx.access) }
+    }
+
+    /// The agent new chats run: the one picked in the model menu, else the first installed.
+    pub fn picked_harness(&self) -> Option<&'static dyn Harness> {
+        harness::find(&self.ctx.agent).or_else(harness::first_available)
+    }
+
+    /// The picked agent's id ("omp" when nothing is picked or installed).
+    pub fn agent_id(&self) -> &'static str {
+        self.picked_harness().map(|h| h.id()).unwrap_or("omp")
+    }
+
+    /// The agent a chat runs: the one it started with, else the current pick.
+    fn chat_harness(&self, id: usize) -> Option<&'static dyn Harness> {
+        self.threads.iter().find(|t| t.id == id).and_then(|t| harness::find(&t.agent)).or_else(|| self.picked_harness())
     }
 
     /// Mirror a live chat's transcript into the feed and its running state into the sidebar.
@@ -124,6 +140,7 @@ impl TakoApp {
                 ago_min: 0,
                 // "" = real, worktree on its way
                 path: Some(String::new()),
+                agent: self.picked_harness().map(|h| h.id().to_string()).unwrap_or_default(),
             },
         );
         let blocks = vec![Block::User { text: text.clone(), steer: false }, Block::Thinking];
@@ -194,7 +211,7 @@ impl TakoApp {
     fn on_setup(&mut self, id: usize, msg: SetupMsg, cx: &mut Context<Self>) -> bool {
         match msg {
             SetupMsg::Step(step) => {
-                let agent = harness::first_available().map(|h| h.name()).unwrap_or("agent");
+                let agent = self.chat_harness(id).map(|h| h.name()).unwrap_or("agent");
                 if let Some(s) = self.chat.setup.get_mut(&id) {
                     s.label = Some(match step {
                         workspace::Step::CreatingWorktree => "Creating worktree".into(),
@@ -232,10 +249,17 @@ impl TakoApp {
     /// Start the agent in a real chat's worktree and send whatever was typed meanwhile.
     fn start_session(&mut self, id: usize, cx: &mut Context<Self>) {
         let Some(cwd) = self.wt_path(id) else { return };
-        let cfg = self.session_config(cwd);
+        let h = self.chat_harness(id);
+        let cfg = self.session_config(cwd, h.map(|h| h.id()).unwrap_or(""));
+        // chats from before there was a choice keep the agent they restart with
+        if let Some((h, t)) = h.zip(self.threads.iter_mut().find(|t| t.id == id)) {
+            if t.agent.is_empty() {
+                t.agent = h.id().to_string();
+            }
+        }
         let tab = self.chat.on_screen().1;
         let Some(l) = self.chat.live.get_mut(&id) else { return };
-        match harness::first_available() {
+        match h {
             None => {
                 l.pending.clear();
                 l.thinking(false);

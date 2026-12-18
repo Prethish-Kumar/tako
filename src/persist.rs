@@ -47,6 +47,8 @@ pub struct SavedThread {
     pub path: String,
     pub pr: u32,
     pub pr_state: String,
+    /// The harness id of the chat's agent; "" in state saved before there was a choice.
+    pub agent: String,
 }
 
 fn pr_state_name(s: data::PrState) -> &'static str {
@@ -104,6 +106,8 @@ impl TakoApp {
                 ("access".into(), self.ctx.access.into()),
                 ("env".into(), self.ctx.env.into()),
                 ("model".into(), self.ctx.model.clone()),
+                ("agent".into(), self.ctx.agent.clone()),
+                ("claude_model".into(), self.ctx.claude_model.clone()),
                 ("effort".into(), self.ctx.effort.into()),
                 ("project".into(), self.ctx.project.clone()),
                 ("branch".into(), self.ctx.branch.clone()),
@@ -128,6 +132,7 @@ impl TakoApp {
                         path: t.path.clone()?,
                         pr: t.pr,
                         pr_state: pr_state_name(t.pr_state).into(),
+                        agent: t.agent.clone(),
                     })
                 })
                 .collect(),
@@ -198,6 +203,7 @@ impl TakoApp {
                     unread: false,
                     ago_min: 0,
                     path: Some(st.path.clone()),
+                    agent: st.agent.clone(),
                 },
             );
             self.chat.set_transcript(
@@ -218,6 +224,12 @@ impl TakoApp {
         }
         if let Some(v) = c.get("effort").and_then(|v| pick(crate::ctx::EFFORT, v)) {
             self.ctx.effort = v;
+        }
+        if let Some(v) = c.get("agent").filter(|v| crate::agent::harness::find(v).is_some()) {
+            self.ctx.agent = v.clone();
+        }
+        if let Some(v) = c.get("claude_model").filter(|v| crate::agent::harness::CLAUDE_MODELS.iter().any(|m| m.0 == v.as_str())) {
+            self.ctx.claude_model = v.clone();
         }
         if let Some(v) = c.get("project").filter(|v| self.projects.iter().any(|p| p.id == v.as_str())) {
             self.ctx.project = v.clone();

@@ -4,8 +4,8 @@
 //!
 //! - `harness` — the interface every coding agent implements (`Harness`, `AgentSession`,
 //!   `Event`), plus the registry of known agents.
-//! - `acp` — a client for the Agent Client Protocol. omp runs through it today; Claude Code and
-//!   Codex (via their ACP adapters) are one registry entry each.
+//! - `acp` — a client for the Agent Client Protocol. omp and Claude Code (through its ACP
+//!   adapter) run through it; Codex (via `codex-acp`) would be one more registry entry.
 //! - `omp` — omp's model catalog, and signing in to model providers through it.
 //! - `workspace` — projects on disk and per-chat git worktrees (with copy-on-write build caches).
 //! - `git` — status / stage / commit / push, and pull requests through `gh`.

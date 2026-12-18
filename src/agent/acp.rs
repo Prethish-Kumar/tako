@@ -30,8 +30,40 @@ pub struct AcpHarness {
     pub name: &'static str,
     pub program: &'static str,
     pub args: &'static [&'static str],
+    /// Another way to start the agent when `program` isn't installed (e.g. through npx):
+    /// the executable and the arguments that replace `args`.
+    pub fallback: Option<fn() -> Option<(PathBuf, Vec<String>)>>,
     pub extra_args: fn(&SessionConfig) -> Vec<String>,
+    /// Environment variables for the agent process.
+    pub env: fn(&SessionConfig) -> Vec<(String, String)>,
+    /// `configOptions` for `session/new` (`{ "configId", "value" }` entries).
+    pub config_options: fn(&SessionConfig) -> Vec<Value>,
     pub install_hint: &'static str,
+    /// How to sign in, finishing "<name> needs you to sign in: …".
+    pub login_hint: &'static str,
+}
+
+impl AcpHarness {
+    /// The executable and its leading arguments.
+    fn launch(&self) -> Option<(PathBuf, Vec<String>)> {
+        match env::which(self.program) {
+            Some(exe) => Some((exe, self.args.iter().map(|s| s.to_string()).collect())),
+            None => self.fallback.and_then(|f| f()),
+        }
+    }
+}
+
+/// Nothing extra (for `extra_args` / `env` / `config_options`).
+pub fn none<T>(_: &SessionConfig) -> Vec<T> {
+    vec![]
+}
+
+/// What a harness adds to a plain ACP session.
+#[derive(Default)]
+pub struct AcpOptions {
+    pub env: Vec<(String, String)>,
+    pub config_options: Vec<Value>,
+    pub login_hint: String,
 }
 
 impl Harness for AcpHarness {
@@ -42,16 +74,16 @@ impl Harness for AcpHarness {
         self.name
     }
     fn program(&self) -> Option<PathBuf> {
-        env::which(self.program)
+        self.launch().map(|(exe, _)| exe)
     }
     fn install_hint(&self) -> &'static str {
         self.install_hint
     }
     fn start(&self, cfg: &SessionConfig) -> Result<Box<dyn AgentSession>, String> {
-        let exe = self.program().ok_or_else(|| format!("{} isn't installed. {}", self.name, self.install_hint))?;
-        let mut args: Vec<String> = self.args.iter().map(|s| s.to_string()).collect();
+        let (exe, mut args) = self.launch().ok_or_else(|| format!("{} isn't installed. {}", self.name, self.install_hint))?;
         args.extend((self.extra_args)(cfg));
-        Ok(Box::new(AcpSession::spawn(self.name, &exe, &args, cfg)?))
+        let opts = AcpOptions { env: (self.env)(cfg), config_options: (self.config_options)(cfg), login_hint: self.login_hint.to_string() };
+        Ok(Box::new(AcpSession::spawn_with(self.name, &exe, &args, cfg, opts)?))
     }
 }
 
@@ -85,6 +117,8 @@ struct State {
 struct Shared {
     name: String,
     cwd: PathBuf,
+    config_options: Vec<Value>,
+    login_hint: String,
     access: Access,
     stdin: Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
@@ -101,6 +135,10 @@ pub struct AcpSession {
 
 impl AcpSession {
     pub fn spawn(name: &str, exe: &Path, args: &[String], cfg: &SessionConfig) -> Result<AcpSession, String> {
+        AcpSession::spawn_with(name, exe, args, cfg, AcpOptions::default())
+    }
+
+    pub fn spawn_with(name: &str, exe: &Path, args: &[String], cfg: &SessionConfig, opts: AcpOptions) -> Result<AcpSession, String> {
         if env::log_enabled() {
             eprintln!("[agent] start {} {} (in {})", exe.display(), args.join(" "), cfg.cwd.display());
         }
@@ -108,6 +146,7 @@ impl AcpSession {
             .args(args)
             .current_dir(&cfg.cwd)
             .env("PATH", env::search_path())
+            .envs(opts.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -117,6 +156,8 @@ impl AcpSession {
         let sh = Arc::new(Shared {
             name: name.to_string(),
             cwd: cfg.cwd.clone(),
+            config_options: opts.config_options,
+            login_hint: if opts.login_hint.is_empty() { format!("run `{name}` in a terminal and use /login") } else { opts.login_hint },
             access: cfg.access,
             stdin: Mutex::new(child.stdin.take()),
             next_id: AtomicU64::new(1),
@@ -329,14 +370,18 @@ fn on_response(sh: &Shared, id: &Value, result: Option<&Value>, error: Option<&V
                 return;
             }
             let cwd = sh.cwd.display().to_string();
-            sh.request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Pending::NewSession);
+            let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+            if !sh.config_options.is_empty() {
+                params["configOptions"] = Value::Array(sh.config_options.clone());
+            }
+            sh.request("session/new", params, Pending::NewSession);
         }
         Pending::NewSession => {
             if let Some(e) = error {
                 let text = error_text(e);
                 let low = text.to_lowercase();
                 sh.emit(Event::Error(if low.contains("auth") || low.contains("login") || low.contains("credential") {
-                    format!("{} needs you to sign in: run `{}` in a terminal and use /login. ({text})", sh.name, sh.name)
+                    format!("{} needs you to sign in: {}. ({text})", sh.name, sh.login_hint)
                 } else {
                     format!("{} couldn't open a session: {text}", sh.name)
                 }));
@@ -486,7 +531,8 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
                     return;
                 }
             }
-            let title = u.get("title").and_then(Value::as_str).map(|t| tool_label(u.get("name").and_then(Value::as_str), t, u.get("rawInput")));
+            let name = tool_name(u);
+            let title = u.get("title").and_then(Value::as_str).map(|t| tool_label(name, t, u.get("rawInput")));
             let status = u.get("status").and_then(Value::as_str).map(tool_status);
             let output = u.get("content").and_then(Value::as_array).map(|c| content_text(c, &sh.cwd)).filter(|s| !s.is_empty());
             let new = sh.state.lock().unwrap().tools.insert(id.clone());
@@ -495,7 +541,7 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
                     id: id.clone(),
                     title: title.clone().unwrap_or_else(|| "Tool".into()),
                     // the tool's own name when we know it ("read", "bash"…), else ACP's kind
-                    kind: u.get("name").or(u.get("kind")).and_then(Value::as_str).unwrap_or("other").to_string(),
+                    kind: name.or(u.get("kind").and_then(Value::as_str)).unwrap_or("other").to_string(),
                 });
             }
             let status = status.filter(|s| *s != ToolStatus::Pending);
@@ -537,6 +583,40 @@ fn subagent_call(sh: &Shared, id: &str, u: &Value) -> bool {
         sh.emit(Event::Error(if why.is_empty() { "Subagents failed to start".into() } else { format!("Subagents failed: {why}") }));
     }
     true
+}
+
+/// The tool's own name in omp's terms ("read", "bash"…). omp sends it as `name`; Claude Code's
+/// adapter sends its tools ("Read", "Bash"…) as `name` and `_meta.claudeCode.toolName`.
+fn tool_name(u: &Value) -> Option<&str> {
+    let n = u.get("name").or_else(|| u.get("_meta").and_then(|m| m.get("claudeCode")).and_then(|c| c.get("toolName"))).and_then(Value::as_str)?;
+    Some(match n {
+        "Read" => "read",
+        "Write" => "write",
+        "Edit" | "MultiEdit" | "NotebookEdit" => "edit",
+        "Bash" => "bash",
+        "Grep" => "grep",
+        "Glob" => "glob",
+        "WebSearch" => "web_search",
+        "WebFetch" => "fetch",
+        other => other,
+    })
+}
+
+/// Text without the Markdown code fence some agents wrap output in ("```console\n…\n```").
+fn unfence(t: &str) -> &str {
+    let t = t.trim_end();
+    match (t.strip_prefix("```"), t.ends_with("```")) {
+        (Some(rest), true) if t.len() >= 6 => match rest.split_once('\n') {
+            Some((lang, body)) if !lang.contains('`') => body.strip_suffix("```").unwrap_or(body).trim_end(),
+            _ => t,
+        },
+        _ => t,
+    }
+}
+
+#[cfg(test)]
+pub fn unfence_for_test(t: &str) -> &str {
+    unfence(t)
 }
 
 fn num(v: &Value, key: &str) -> f64 {
@@ -607,9 +687,9 @@ fn tool_label(name: Option<&str>, title: &str, input: Option<&Value>) -> String 
     let file = |p: &str| p.trim_start_matches("local://").to_string();
     let first_line = title.lines().next().unwrap_or("").trim();
     let label = match name {
-        Some("read") => arg("path").map(|p| format!("Read {}", file(p))),
-        Some("write") => arg("path").map(|p| format!("Write {}", file(p))),
-        Some("edit") => arg("path").or_else(|| arg("input").and_then(|s| s.strip_prefix('[')).and_then(|s| s.split(['#', ']']).next())).map(|p| format!("Edit {}", file(p))),
+        Some("read") => arg("path").or(arg("file_path")).map(|p| format!("Read {}", file(p))),
+        Some("write") => arg("path").or(arg("file_path")).map(|p| format!("Write {}", file(p))),
+        Some("edit") => arg("path").or(arg("file_path")).or(arg("notebook_path")).or_else(|| arg("input").and_then(|s| s.strip_prefix('[')).and_then(|s| s.split(['#', ']']).next())).map(|p| format!("Edit {}", file(p))),
         Some("grep") => arg("pattern").map(|p| match arg("path") {
             Some(path) => format!("Grep `{p}` in {path}"),
             None => format!("Grep `{p}`"),
@@ -656,7 +736,7 @@ fn content_text(items: &[Value], cwd: &Path) -> String {
         match it.get("type").and_then(Value::as_str) {
             Some("content") => {
                 if let Some(t) = it.get("content").and_then(|c| c.get("text")).and_then(Value::as_str) {
-                    out.push(t.trim_end().to_string());
+                    out.push(unfence(t).to_string());
                 }
             }
             Some("diff") => {

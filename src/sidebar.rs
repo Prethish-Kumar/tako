@@ -354,10 +354,15 @@ impl TakoApp {
         }
         let icon = n.icon;
         let label = n.label.clone().map(leak);
-        self.projects.insert(0, data::Project { id: leak(id.clone()), name: leak(name), icon, label });
+        // every new project is a real repository: an existing folder, a clone, or a fresh `git init`
+        let src = match n.src {
+            NpSrc::Folder => crate::agent_ui::ProjectSource::Folder(n.path.read(cx).value().to_string()),
+            NpSrc::Clone => crate::agent_ui::ProjectSource::Clone(n.url.read(cx).value().to_string()),
+            NpSrc::Empty => crate::agent_ui::ProjectSource::New(name.clone()),
+        };
+        let _ = id;
         self.sidebar.np = None;
-        self.sidebar.collapsed.remove(&id);
-        self.sidebar.flash = Some((id, Tween::new(1600.)));
+        self.add_real_project(name, icon, label, src, cx);
         cx.notify();
     }
 
@@ -1056,7 +1061,8 @@ impl TakoApp {
                             .child(icon("branch", 11., t.text_3))
                             .child(div().min_w_0().truncate().font_family(MONO).text_size(px(11.)).child(th.branch.clone())),
                     )
-                    .child(div().flex().items_center().gap(px(3.)).text_color(pr_c).child(icon("pr", 11., pr_c)).child(format!("#{}", th.pr))),
+                    // real chats have no PR number until one is opened
+                    .when(th.pr > 0, |d| d.child(div().flex().items_center().gap(px(3.)).text_color(pr_c).child(icon("pr", 11., pr_c)).child(format!("#{}", th.pr)))),
             )
     }
 
@@ -1179,10 +1185,7 @@ impl TakoApp {
                         })))
                         .when(src == NpSrc::Folder, |d| {
                             d.child(field("Folder").child(inbox().child(icon("folder", 15., t.text_3)).child(div().flex_1().child(Input::new(&path).appearance(false).font_family(MONO).text_size(px(13.)))).child(btn("np-browse", "Browse…", false, true).on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(n) = &this.sidebar.np {
-                                    n.path.update(cx, |s, cx| s.set_value("~/code/side-quest", window, cx));
-                                }
-                                cx.notify();
+                                this.pick_project_folder(window, cx);
                             })))))
                         })
                         .when(src == NpSrc::Clone, |d| d.child(field("Repository URL").child(inbox().child(icon("github", 15., t.text_3)).child(div().flex_1().child(Input::new(&url).appearance(false).font_family(MONO).text_size(px(13.)))))))

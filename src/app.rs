@@ -83,6 +83,38 @@ pub struct NavFx {
 /// frames), while the composer glides between its two slots.
 pub const GHOST_MS: f32 = 180.;
 pub const GLIDE_MS: f32 = 260.;
+
+/// Sidebar / right panel slide: quick, so toggling never feels like waiting.
+pub const PANEL_MS: f32 = 150.;
+pub const SIDEBAR_W: f32 = 300.;
+pub const RIGHT_W: f32 = 340.;
+
+/// Flip a panel and start (or reverse) its slide. Reversing mid-slide continues from
+/// roughly where it is instead of jumping.
+fn toggle_panel(open: &mut bool, at: &mut Option<std::time::Instant>) {
+    *open = !*open;
+    if reduced_motion() {
+        *at = None;
+        return;
+    }
+    let now = std::time::Instant::now();
+    let left_ms = at.map(|t| (PANEL_MS - t.elapsed().as_secs_f32() * 1000.).max(0.)).unwrap_or(0.);
+    *at = Some(now.checked_sub(std::time::Duration::from_secs_f32(left_ms / 1000.)).unwrap_or(now));
+}
+
+/// 0 (hidden) → 1 (shown) for a panel, eased; keeps frames coming while it moves.
+fn panel_k(open: bool, at: &mut Option<std::time::Instant>, window: &mut Window) -> f32 {
+    let end = if open { 1. } else { 0. };
+    let Some(t0) = *at else { return end };
+    let p = t0.elapsed().as_secs_f32() * 1000. / PANEL_MS;
+    if p >= 1. {
+        *at = None;
+        return end;
+    }
+    window.request_animation_frame();
+    let e = ease_snappy(p);
+    if open { e } else { 1. - e }
+}
 impl NavFx {
     fn new(v: View) -> Self {
         NavFx { last: v, from: v, at: None, slot_home: Default::default(), slot_chat: Default::default(), glide: None, ghost: false }
@@ -126,6 +158,11 @@ pub struct TakoApp {
     pub nav: NavFx,
     pub sidebar_open: bool,
     pub right_open: bool,
+    /// Slide state of the two side panels (start of the running slide).
+    pub sidebar_at: Option<std::time::Instant>,
+    pub right_at: Option<std::time::Instant>,
+    /// Current slide position of the sidebar, 0 hidden → 1 shown (read by the chat tab bar).
+    pub sidebar_k: f32,
     pub threads: Vec<Thread>,
     pub projects: Vec<Project>,
     pub active: usize,
@@ -139,6 +176,7 @@ pub struct TakoApp {
     pub overlays: OverlayState,
     pub scene: SceneState,
     pub ctx: crate::ctx::CtxState,
+    pub accounts: crate::accounts::AccountsState,
     animating_theme: bool,
     labels_seen: Vec<(String, String, u32)>,
     pub persist_last: Option<crate::persist::Saved>,
@@ -149,14 +187,17 @@ pub struct TakoApp {
 
 impl TakoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let threads = data::threads();
+        let threads: Vec<Thread> = vec![];
         let mut s = TakoApp {
             view: View::Home,
             nav: NavFx::new(View::Home),
             sidebar_open: true,
             right_open: true,
-            projects: data::projects(),
-            active: 1,
+            sidebar_at: None,
+            right_at: None,
+            sidebar_k: 1.,
+            projects: vec![],
+            active: 0,
             focus: cx.focus_handle(),
             sidebar: SidebarState::default(),
             chat: ChatState::new(window, cx),
@@ -166,6 +207,7 @@ impl TakoApp {
             overlays: OverlayState::new(window, cx),
             scene: SceneState::new(),
             ctx: crate::ctx::CtxState::new(),
+            accounts: crate::accounts::AccountsState::new(window, cx),
             threads,
             animating_theme: false,
             labels_seen: vec![],
@@ -176,6 +218,9 @@ impl TakoApp {
         };
         s.chat.load(&s.threads, s.active);
         s.restore_state(cx);
+        s.refresh_models(cx);
+        s.refresh_providers(window, cx); // which providers you're signed in to: the model menu shows only theirs
+        s.refresh_usage(false, cx);
         // Shortcuts dispatch along the focused element's path; start with the app root focused.
         window.focus(&s.focus, cx);
         if s.pages.settings.startup == "chats" {
@@ -222,6 +267,28 @@ impl TakoApp {
                 }
             }
             "newtab" => self.open_tab(crate::chat::TabKind::NewTab, "New Tab", cx),
+            "slash" => {
+                // a picked chip at the caret, as from the "/" menu
+                let inp = if self.view == View::Home { self.home_input() } else { self.chat.input.clone() };
+                let name = if v.is_empty() { "skill:debug" } else { v };
+                inp.update(cx, |s, cx| {
+                    if s.replace_with_token(crate::slash::chip_token(name), window, cx).is_ok() {
+                        s.insert(" ", window, cx);
+                    }
+                });
+            }
+            // snapshots don't load the saved command list: "cmds:skill:debug,compact"
+            "cmds" => self.chat.commands = v.split(',').map(|name| crate::agent::harness::Command { name: name.to_string(), description: String::new(), hint: String::new() }).collect(),
+            // sign in to an omp provider: "connect:deepseek"
+            "connect" => self.connect_provider(v.to_string(), window, cx),
+            "type" => {
+                let home = self.view == View::Home;
+                let inp = if home { self.home_input() } else { self.chat.input.clone() };
+                inp.update(cx, |s, cx| s.insert(v.to_string(), window, cx));
+                self.slash_changed(home, cx); // `insert` is silent; typing isn't
+            }
+            "branch" => self.ctx.branch = v.to_string(),
+            "project" => self.ctx.project = v.to_string(),
             "nosidebar" => self.sidebar_open = false,
             "dump" => {
                 let tab = self.chat.tabs.iter().find(|t| t.id == self.chat.active_tab).map(|t| t.name.clone()).unwrap_or_default();
@@ -253,6 +320,8 @@ impl TakoApp {
                 let k: &'static str = match v { "access" => "access", "env" => "env", "project" => "project", "branch" => "branch", _ => "model" };
                 self.open_ctx(k, window, cx);
             }
+            // the agent new chats run ("omp" / "claude")
+            "agent" => self.ctx_set("agent", v.to_string(), cx),
             "toast" => self.toast(v.to_string(), cx),
             "select" => {
                 self.set_sel_mode(true, cx);
@@ -275,7 +344,21 @@ impl TakoApp {
     }
 
     pub fn thread(&self) -> &Thread {
-        self.threads.iter().find(|t| t.id == self.active).unwrap_or(&self.threads[0])
+        // with no chats yet, an empty stand-in keeps the views that ask for "the current chat" simple
+        static NONE: std::sync::LazyLock<Thread> = std::sync::LazyLock::new(|| Thread {
+            id: 0,
+            title: String::new(),
+            repo: String::new(),
+            pr: 0,
+            pr_state: data::PrState::Draft,
+            branch: String::new(),
+            running: false,
+            unread: false,
+            ago_min: 0,
+            path: None,
+            agent: String::new(),
+        });
+        self.threads.iter().find(|t| t.id == self.active).or(self.threads.first()).unwrap_or(&NONE)
     }
 
     pub fn open_thread(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -353,7 +436,7 @@ impl TakoApp {
             .pl(px(14. + 64.))
             .pr(px(14.))
             .child(tb_btn("tb-sidebar", "sidebar").on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
+                toggle_panel(&mut this.sidebar_open, &mut this.sidebar_at);
                 cx.notify();
             })))
             .child(tb_btn("tb-left", "left"))
@@ -371,7 +454,7 @@ impl TakoApp {
             .items_center()
             .gap(px(2.))
             .child(b("tb-panel", "panel-r").on_click(cx.listener(|this, _, _, cx| {
-                this.right_open = !this.right_open;
+                toggle_panel(&mut this.right_open, &mut this.right_at);
                 cx.notify();
             })))
     }
@@ -537,8 +620,11 @@ impl Render for TakoApp {
             }
         }
         let page_p = if matches!(view, View::Automations | View::Plugins | View::Settings | View::Stats) { self.nav.p(0., 260.) } else { 1. };
-        let show_sidebar = !covered && !empty && self.sidebar_open;
-        let show_right = !covered && !empty && self.right_open;
+        let sb_k = panel_k(self.sidebar_open, &mut self.sidebar_at, window);
+        let rp_k = panel_k(self.right_open, &mut self.right_at, window);
+        self.sidebar_k = sb_k;
+        let show_sidebar = !covered && !empty && sb_k > 0.;
+        let show_right = !covered && !empty && rp_k > 0.;
 
         let main: AnyElement = if covered { div().into_any_element() } else { match view {
             View::Home => self.render_home(window, cx).into_any_element(),
@@ -554,11 +640,11 @@ impl Render for TakoApp {
             .track_focus(&self.focus)
             .key_context("Tako")
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.sidebar_open = !this.sidebar_open;
+                toggle_panel(&mut this.sidebar_open, &mut this.sidebar_at);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleRight, _, cx| {
-                this.right_open = !this.right_open;
+                toggle_panel(&mut this.right_open, &mut this.right_at);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &NewChat, _, cx| this.go(View::Home, cx)))
@@ -595,7 +681,10 @@ impl Render for TakoApp {
             .line_height(relative(1.21))
             .flex()
             .when(!covered, |d| d.child(self.render_rail(cx)))
-            .when(show_sidebar, |d| d.child(self.render_sidebar(window, cx)))
+            .when(show_sidebar, |d| {
+                let el = self.render_sidebar(window, cx).into_any_element();
+                d.child(slide_panel("sidebar-slide", el, SIDEBAR_W, sb_k, true))
+            })
             .child(
                 div()
                     .flex_1()
@@ -606,7 +695,10 @@ impl Render for TakoApp {
                     .when(view == View::Chats && !covered, |d| d.children(self.render_bleed(cx)))
                     .child(div().size_full().relative().top(px(8. * (1. - page_p))).opacity(page_p).child(main)),
             )
-            .when(show_right, |d| d.child(self.render_right(window, cx)))
+            .when(show_right, |d| {
+                let el = self.render_right(window, cx).into_any_element();
+                d.child(slide_panel("right-slide", el, RIGHT_W, rp_k, false))
+            })
             .children((!covered).then(|| self.render_nav_ghost(window, cx)).flatten())
             .when(!covered, |d| d.child(self.render_titlebar(window, cx)))
             .children(self.render_overlays(window, cx))
@@ -614,4 +706,29 @@ impl Render for TakoApp {
             .children(self.render_toast(window, cx))
             .child(self.fps.clone())
     }
+}
+
+/// Wrap a side panel so it slides: the slot's width follows `k` while the panel keeps its
+/// full width inside (no reflow). The left panel slides out to the left, the right one to
+/// the right; a light fade rides along.
+fn slide_panel(id: &'static str, el: AnyElement, w: f32, k: f32, left: bool) -> AnyElement {
+    if k >= 1. {
+        return el;
+    }
+    div()
+        .id(id)
+        .h_full()
+        .flex_none()
+        .overflow_hidden()
+        .w(px(w * k))
+        .child(
+            div()
+                .h_full()
+                .w(px(w))
+                .flex_none()
+                .when(left, |d| d.ml(px(-w * (1. - k))))
+                .opacity(0.35 + 0.65 * k)
+                .child(el),
+        )
+        .into_any_element()
 }

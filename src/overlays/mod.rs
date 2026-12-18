@@ -40,7 +40,8 @@ impl TakoApp {
 
     /// Actions owned by feature modules.
     pub fn run_ext_action(&mut self, k: &str, v: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = theme_pop::act(self, k, v, window, cx)
+        let _ = crate::agent_ui::act(self, k, v, window, cx)
+            || theme_pop::act(self, k, v, window, cx)
             || profile::act(self, k, v, window, cx)
             || usage::act(self, k, v, window, cx)
             || onboarding::act(self, k, v, window, cx)

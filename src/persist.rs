@@ -29,6 +29,44 @@ pub struct Saved {
     pub automations: Option<Vec<crate::pages::automations::Automation>>,
     pub auto_next_id: usize,
     pub plugins: Option<Vec<String>>,
+    /// Repository folders of real projects, by project id.
+    pub project_paths: BTreeMap<String, String>,
+    /// Chats backed by real worktrees (the demo chats are rebuilt from data.rs every launch).
+    pub real_threads: Vec<SavedThread>,
+    /// The agent's slash commands (name, description, hint), for the "/" menu at launch.
+    pub commands: Vec<(String, String, String)>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+pub struct SavedThread {
+    pub id: usize,
+    pub title: String,
+    pub repo: String,
+    pub branch: String,
+    pub path: String,
+    pub pr: u32,
+    pub pr_state: String,
+    /// The harness id of the chat's agent; "" in state saved before there was a choice.
+    pub agent: String,
+}
+
+fn pr_state_name(s: data::PrState) -> &'static str {
+    match s {
+        data::PrState::Open => "open",
+        data::PrState::Merged => "merged",
+        data::PrState::Draft => "draft",
+        data::PrState::Closed => "closed",
+    }
+}
+
+fn pr_state_from(s: &str) -> data::PrState {
+    match s {
+        "open" => data::PrState::Open,
+        "merged" => data::PrState::Merged,
+        "closed" => data::PrState::Closed,
+        _ => data::PrState::Draft,
+    }
 }
 
 fn path() -> PathBuf {
@@ -67,7 +105,9 @@ impl TakoApp {
             ctx: BTreeMap::from([
                 ("access".into(), self.ctx.access.into()),
                 ("env".into(), self.ctx.env.into()),
-                ("model".into(), self.ctx.model.into()),
+                ("model".into(), self.ctx.model.clone()),
+                ("agent".into(), self.ctx.agent.clone()),
+                ("claude_model".into(), self.ctx.claude_model.clone()),
                 ("effort".into(), self.ctx.effort.into()),
                 ("project".into(), self.ctx.project.clone()),
                 ("branch".into(), self.ctx.branch.clone()),
@@ -79,6 +119,24 @@ impl TakoApp {
             automations: Some(self.pages.auto.autos.clone()),
             auto_next_id: self.pages.auto.next_id,
             plugins: Some(self.pages.plugins.installed_order.iter().map(|s| s.to_string()).collect()),
+            project_paths: self.projects.iter().filter_map(|p| p.path.clone().map(|path| (p.id.to_string(), path))).collect(),
+            real_threads: self
+                .threads
+                .iter()
+                .filter_map(|t| {
+                    Some(SavedThread {
+                        id: t.id,
+                        title: t.title.clone(),
+                        repo: t.repo.clone(),
+                        branch: t.branch.clone(),
+                        path: t.path.clone()?,
+                        pr: t.pr,
+                        pr_state: pr_state_name(t.pr_state).into(),
+                        agent: t.agent.clone(),
+                    })
+                })
+                .collect(),
+            commands: self.chat.commands.iter().map(|c| (c.name.clone(), c.description.clone(), c.hint.clone())).collect(),
         }
     }
 
@@ -114,13 +172,44 @@ impl TakoApp {
             self.projects = sv
                 .projects
                 .iter()
+                // projects saved before the demo data went away have no folder: drop them
+                .filter(|(id, ..)| sv.project_paths.contains_key(id))
                 .map(|(id, name, icon, label)| data::Project {
                     id: leak(id),
                     name: leak(name),
                     icon: crate::pix::icon_ids().find(|i| i == icon).unwrap_or("star"),
                     label: label.as_deref().map(leak),
+                    path: sv.project_paths.get(id).cloned(),
                 })
                 .collect();
+        }
+        self.chat.commands = sv.commands.iter().map(|(name, description, hint)| crate::agent::harness::Command { name: name.clone(), description: description.clone(), hint: hint.clone() }).collect();
+        // real chats whose worktree still exists come back (their transcript doesn't, yet)
+        for st in &sv.real_threads {
+            if !std::path::Path::new(&st.path).is_dir() || self.threads.iter().any(|t| t.path.as_deref() == Some(st.path.as_str())) {
+                continue;
+            }
+            let id = if self.threads.iter().any(|t| t.id == st.id) { self.threads.iter().map(|t| t.id).max().unwrap_or(0) + 1 } else { st.id };
+            self.threads.insert(
+                0,
+                data::Thread {
+                    id,
+                    title: st.title.clone(),
+                    repo: st.repo.clone(),
+                    pr: st.pr,
+                    pr_state: pr_state_from(&st.pr_state),
+                    branch: st.branch.clone(),
+                    running: false,
+                    unread: false,
+                    ago_min: 0,
+                    path: Some(st.path.clone()),
+                    agent: st.agent.clone(),
+                },
+            );
+            self.chat.set_transcript(
+                (id, 0),
+                vec![data::Block::Text(format!("_Worktree `{}` · send a message to keep going._", st.branch))],
+            );
         }
         let c = &sv.ctx;
         if let Some(v) = c.get("access").and_then(|v| crate::ctx::ACCESS.iter().find(|a| a.id == v)) {
@@ -129,14 +218,23 @@ impl TakoApp {
         if let Some(v) = c.get("env") {
             self.ctx.env = crate::ctx::env(v).id;
         }
-        if let Some(v) = c.get("model").and_then(|v| crate::ctx::MODELS.iter().find(|m| m.0 == v)) {
-            self.ctx.model = v.0;
+        // an omp selector ("provider/id"); names from before the catalog ("Opus 5.5") are dropped
+        if let Some(v) = c.get("model").filter(|v| v.contains('/')) {
+            self.ctx.model = v.clone();
         }
         if let Some(v) = c.get("effort").and_then(|v| pick(crate::ctx::EFFORT, v)) {
             self.ctx.effort = v;
         }
-        if let Some(v) = c.get("project") {
+        if let Some(v) = c.get("agent").filter(|v| crate::agent::harness::find(v).is_some()) {
+            self.ctx.agent = v.clone();
+        }
+        if let Some(v) = c.get("claude_model").filter(|v| crate::agent::harness::CLAUDE_MODELS.iter().any(|m| m.0 == v.as_str())) {
+            self.ctx.claude_model = v.clone();
+        }
+        if let Some(v) = c.get("project").filter(|v| self.projects.iter().any(|p| p.id == v.as_str())) {
             self.ctx.project = v.clone();
+        } else if let Some(p) = self.projects.first() {
+            self.ctx.project = p.id.to_string();
         }
         if let Some(v) = c.get("branch") {
             self.ctx.branch = v.clone();

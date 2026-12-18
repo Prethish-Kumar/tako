@@ -349,10 +349,23 @@ fn projects_worktrees_and_git() {
     assert!(!repo.root.join("fresh.txt").exists(), "the main checkout isn't touched");
     assert_eq!(fs::read_to_string(wt3.path.join("a.txt")).unwrap(), "one\n");
     assert!(git::git_ok(&wt3.path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_none(), "no upstream until the first push");
-    workspace::remove_worktree(&repo.root, &wt3.path, &wt3.branch).unwrap();
+    // deleting: its branch holds nothing of its own (it's on origin/main, ahead of the main
+    // checkout's HEAD), so the branch goes too
+    assert_eq!(fs::canonicalize(workspace::repo_of_worktree(&wt3.path).unwrap()).unwrap(), fs::canonicalize(&repo.root).unwrap());
+    assert!(workspace::remove_worktree(&repo.root, &wt3.path, &wt3.branch).unwrap());
+    assert!(!wt3.path.exists());
+    assert!(git::git_ok(&repo.root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", wt3.branch)]).is_none());
 
-    workspace::remove_worktree(&repo.root, &wt2.path, &wt2.branch).unwrap();
+    // a commit that's nowhere else keeps its branch
+    sh(&wt2.path, "echo mine > mine.txt && git add mine.txt && git commit -qm mine");
+    assert!(!workspace::remove_worktree(&repo.root, &wt2.path, &wt2.branch).unwrap());
     assert!(!wt2.path.exists());
+    assert!(git::git_ok(&repo.root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", wt2.branch)]).is_some());
+
+    // a worktree folder deleted by hand is pruned; its fully pushed branch goes
+    sh(&home, &format!("rm -rf '{}'", wt.path.display()));
+    assert!(workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap());
+    assert!(!git::git(&repo.root, &["worktree", "list"]).unwrap().contains("fix-the-login-bug"));
     assert_eq!(workspace::slug("  Hello, World! ", 32), "hello-world");
     assert_eq!(workspace::slug("!!!", 32), "task");
 }

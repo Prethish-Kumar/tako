@@ -232,10 +232,26 @@ fn copy_env_files(root: &Path, worktree: &Path) {
     }
 }
 
-/// Remove a chat's worktree (and its branch if it was never pushed or merged anywhere).
-pub fn remove_worktree(repo_root: &Path, path: &Path, branch: &str) -> Result<(), String> {
-    let p = path.display().to_string();
-    git::git(repo_root, &["worktree", "remove", "--force", &p])?;
-    let _ = git::git(repo_root, &["branch", "-d", branch]);
-    Ok(())
+/// The main checkout a linked worktree belongs to (its `.git` file points there).
+pub fn repo_of_worktree(path: &Path) -> Result<PathBuf, String> {
+    let common = git::git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map_err(|e| format!("{} isn't a worktree: {e}", env::tildify(path)))?;
+    PathBuf::from(common).parent().map(Path::to_path_buf).ok_or_else(|| format!("{} has no main checkout", env::tildify(path)))
+}
+
+/// Remove a chat's worktree, discarding uncommitted changes, then its branch, unless that has
+/// commits that exist nowhere else (on no remote, and not merged into the main checkout).
+/// Returns whether the branch went too. A worktree folder that's already gone is pruned.
+pub fn remove_worktree(repo_root: &Path, path: &Path, branch: &str) -> Result<bool, String> {
+    if path.exists() {
+        let p = path.display().to_string();
+        git::git(repo_root, &["worktree", "remove", "--force", &p])?;
+    } else {
+        git::git(repo_root, &["worktree", "prune"])?;
+    }
+    if git::git_ok(repo_root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_none() {
+        return Ok(true);
+    }
+    let only_here: u32 = git::git_ok(repo_root, &["rev-list", "--count", branch, "--not", "--remotes"]).and_then(|n| n.parse().ok()).unwrap_or(u32::MAX);
+    let flag = if only_here == 0 { "-D" } else { "-d" };
+    Ok(git::git_ok(repo_root, &["branch", flag, branch]).is_some())
 }

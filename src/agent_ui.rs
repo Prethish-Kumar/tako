@@ -205,10 +205,13 @@ impl TakoApp {
                 false
             }
             SetupMsg::Done(Ok(wt)) => {
-                if let Some(t) = self.threads.iter_mut().find(|t| t.id == id) {
-                    t.path = Some(wt.path.display().to_string());
-                    t.branch = wt.branch.clone();
-                }
+                let Some(t) = self.threads.iter_mut().find(|t| t.id == id) else {
+                    // the chat was deleted while its worktree was being made
+                    self.remove_worktrees(None, vec![(None, wt.path, wt.branch)], cx);
+                    return true;
+                };
+                t.path = Some(wt.path.display().to_string());
+                t.branch = wt.branch.clone();
                 if let Some(s) = self.chat.setup.get_mut(&id) {
                     s.done = Some(Instant::now());
                 }
@@ -227,6 +230,86 @@ impl TakoApp {
                 true
             }
         }
+    }
+
+    /// Delete chats: stop their agents, take them out of the sidebar, and remove each real chat's
+    /// worktree (and its branch, unless that has commits nowhere else) in the background.
+    pub fn delete_threads(&mut self, ids: Vec<usize>, cx: &mut Context<Self>) {
+        let gone = self.take_threads(&ids, cx);
+        if gone.is_empty() {
+            return;
+        }
+        let mut jobs = vec![];
+        for t in &gone {
+            // dropping the session stops the agent
+            self.chat.live.remove(&t.id);
+            self.chat.setup.remove(&t.id);
+            self.right.real.remove(&t.id);
+            if let Some(p) = t.path.clone().filter(|p| !p.is_empty()) {
+                let root = self.projects.iter().find(|p| p.id == t.repo).and_then(|p| p.path.clone()).map(PathBuf::from);
+                jobs.push((root, PathBuf::from(p), t.branch.clone()));
+            }
+        }
+        let what = match gone.as_slice() {
+            [t] => format!("“{}”", t.title),
+            many => format!("{} chats", many.len()),
+        };
+        if jobs.is_empty() {
+            self.notice(format!("Deleted {what}"), cx);
+        } else {
+            self.notice(format!("Deleting {what}…"), cx);
+            self.remove_worktrees(Some(what), jobs, cx);
+        }
+    }
+
+    /// A message in the sidebar's snack bar when the sidebar is on screen (deleting the last chat
+    /// leaves Chats for Home, which has none), else as a toast.
+    fn notice(&mut self, msg: String, cx: &mut Context<Self>) {
+        if self.view == View::Chats && self.sidebar_open {
+            self.show_snack(msg, false, cx);
+        } else {
+            self.toast(msg, cx);
+        }
+    }
+
+    /// Remove worktrees `(main checkout if known, path, branch)` in the background, then say how it
+    /// went for `what` ("“Fix login”"); `None` reports only failures.
+    fn remove_worktrees(&mut self, what: Option<String>, jobs: Vec<(Option<PathBuf>, PathBuf, String)>, cx: &mut Context<Self>) {
+        let (many, report) = (jobs.len() > 1, what.is_some());
+        cx.spawn(async move |this, cx| {
+            let results: Vec<(String, Result<bool, String>)> = cx
+                .background_executor()
+                .spawn(async move {
+                    jobs.into_iter()
+                        .map(|(root, path, branch)| {
+                            // the worktree knows its repository; if its folder is gone, the project does
+                            let root = workspace::repo_of_worktree(&path).or_else(|e| root.ok_or(e));
+                            let res = root.and_then(|root| workspace::remove_worktree(&root, &path, &branch));
+                            (branch, res)
+                        })
+                        .collect()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let failed: Vec<&String> = results.iter().filter_map(|(_, r)| r.as_ref().err()).collect();
+                let kept: Vec<&str> = results.iter().filter(|(_, r)| matches!(r, Ok(false))).map(|(b, _)| b.as_str()).collect();
+                let what = what.as_deref().unwrap_or("the chat");
+                let msg = if let Some(e) = failed.first() {
+                    format!("Couldn't remove the worktree of {what}: {e}")
+                } else if kept.len() == 1 {
+                    format!("Kept branch {}: unpushed commits", kept[0])
+                } else if !kept.is_empty() {
+                    format!("Kept {} branches with unpushed commits", kept.len())
+                } else {
+                    format!("Deleted {what} and {} worktree{}", if many { "their" } else { "its" }, if many { "s" } else { "" })
+                };
+                if report || !failed.is_empty() {
+                    this.notice(msg, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Start the agent in a real chat's worktree and send whatever was typed meanwhile.

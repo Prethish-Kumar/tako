@@ -330,6 +330,16 @@ impl TakoApp {
             "pjmenu" => self.sidebar.menu = Some(v.to_string()),
             "pjpick" => self.sidebar.picker = Some(v.to_string()),
             "rename" => self.start_rename(v, window, cx),
+            // a chat's right-click menu, its delete confirmation, rename and delete: "wtmenu:3"
+            "wtmenu" => self.open_wt_menu(v.parse().unwrap_or(0), point(px(150.), px(230.)), cx),
+            "wtconfirm" => {
+                self.open_wt_menu(v.parse().unwrap_or(0), point(px(150.), px(230.)), cx);
+                if let Some(m) = self.sidebar.wt_menu.as_mut() {
+                    m.confirm = true;
+                }
+            }
+            "wtrename" => self.start_wt_rename(v.parse().unwrap_or(0), window, cx),
+            "wtdelete" => self.delete_threads(v.split(',').filter_map(|s| s.parse().ok()).collect(), cx),
             "newproject" => self.open_new_project(window, cx),
             "archive" => {
                 let ids: Vec<usize> = v.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -659,6 +669,8 @@ impl Render for TakoApp {
                 this.sidebar.picker = None;
                 this.sidebar.new_label = None;
                 this.sidebar.np = None;
+                this.sidebar.wt_menu = None;
+                this.sidebar.renaming_wt = None;
                 if this.sidebar.sel_mode {
                     this.set_sel_mode(false, cx);
                 }

@@ -71,7 +71,12 @@ one of them:
 2. starts a coding agent in it (`agent::harness::first_available()`, today omp via `omp acp`)
    and streams its events into the feed;
 3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,
-   commit & push, commit & create PR (`gh pr create --fill`), and the PR button opens the PR.
+   commit & push, commit & create PR (`gh pr create --fill`), and the PR button opens the PR;
+4. right-clicking the chat in the sidebar offers rename (also double-click), mark read / unread,
+   copy branch / path, reveal in Finder, a terminal in the worktree, and **Delete**: it stops the
+   agent and removes the worktree (uncommitted changes are lost) and its branch, unless the
+   branch has commits that are on no remote and not merged. Batch delete does the same.
+   Scripted: `wtmenu:<id>`, `wtconfirm:<id>`, `wtrename:<id>`, `wtdelete:<ids>`.
 
 Code:
 - `src/agent/` — UI-free core with unit tests (`cargo test agent::`; needs `git` and `python3`).

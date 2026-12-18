@@ -1,6 +1,7 @@
 //! Sidebar: new chat / new project, worktrees grouped by project (or label)
-//! with pixel icons, project menu (rename, icon, labels), multi-select with
-//! batch actions + undo, search, the New project dialog, and the smooth fold.
+//! with pixel icons, project menu (rename, icon, labels), a chat's right-click
+//! menu (rename, copy, reveal, terminal, delete), multi-select with batch
+//! actions + undo, search, the New project dialog, and the smooth fold.
 
 use crate::{
     app::{TakoApp, View},
@@ -9,6 +10,7 @@ use crate::{
     theme::{ActiveTheme, Theme},
     ui::*,
 };
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
@@ -54,6 +56,14 @@ pub struct NewProject {
     pub opened: Tween,
 }
 
+/// A chat's right-click menu: which chat, where the click was, and whether it's asking to
+/// confirm a delete.
+pub struct WtMenu {
+    pub id: usize,
+    pub at: Point<Pixels>,
+    pub confirm: bool,
+}
+
 pub struct SidebarState {
     pub collapsed: HashSet<String>,
     pub folds: HashMap<String, Fold>,
@@ -63,6 +73,9 @@ pub struct SidebarState {
     pub menu: Option<String>,
     pub picker: Option<String>,
     pub renaming: Option<(String, Entity<InputState>)>,
+    pub wt_menu: Option<WtMenu>,
+    /// A chat whose title is being edited in place.
+    pub renaming_wt: Option<(usize, Entity<InputState>)>,
     pub new_label: Option<(String, Entity<InputState>, usize)>,
     pub sel_mode: bool,
     pub sel: HashSet<usize>,
@@ -93,6 +106,8 @@ impl Default for SidebarState {
             menu: None,
             picker: None,
             renaming: None,
+            wt_menu: None,
+            renaming_wt: None,
             new_label: None,
             sel_mode: false,
             sel: HashSet::new(),
@@ -236,17 +251,29 @@ impl TakoApp {
     }
 
     pub fn archive_threads(&mut self, ids: Vec<usize>, verb: &str, cx: &mut Context<Self>) {
-        let gone: Vec<Thread> = self.threads.iter().filter(|t| ids.contains(&t.id)).cloned().collect();
+        let gone = self.take_threads(&ids, cx);
         if gone.is_empty() {
             return;
         }
-        self.threads.retain(|t| !ids.contains(&t.id));
         let n = gone.len();
-        let active_gone = gone.iter().any(|t| t.id == self.active);
         self.sidebar.undo = gone;
+        self.show_snack(format!("{verb} {n} chat{}", if n > 1 { "s" } else { "" }), true, cx);
+    }
+
+    /// Take chats out of the sidebar (ending selection mode and any menu on them); when the
+    /// open chat goes, the most recent one left opens instead.
+    pub(crate) fn take_threads(&mut self, ids: &[usize], cx: &mut Context<Self>) -> Vec<Thread> {
+        let gone: Vec<Thread> = self.threads.iter().filter(|t| ids.contains(&t.id)).cloned().collect();
+        if gone.is_empty() {
+            return gone;
+        }
+        self.threads.retain(|t| !ids.contains(&t.id));
+        let active_gone = gone.iter().any(|t| t.id == self.active);
         self.sidebar.sel.clear();
         self.sidebar.confirm_del = false;
         self.sidebar.sel_mode = false;
+        self.sidebar.wt_menu = None;
+        self.sidebar.renaming_wt = None;
         if active_gone && self.view == View::Chats {
             if let Some(t) = self.threads.iter().min_by_key(|t| t.ago_min).map(|t| t.id) {
                 self.open_thread(t, cx);
@@ -254,10 +281,10 @@ impl TakoApp {
                 self.view = View::Home;
             }
         }
-        self.show_snack(format!("{verb} {n} chat{}", if n > 1 { "s" } else { "" }), true, cx);
+        gone
     }
 
-    fn show_snack(&mut self, msg: String, undo: bool, cx: &mut Context<Self>) {
+    pub(crate) fn show_snack(&mut self, msg: String, undo: bool, cx: &mut Context<Self>) {
         let at = std::time::Instant::now();
         self.sidebar.snack = Some((msg, undo, at));
         cx.spawn(async move |this, cx| {
@@ -302,6 +329,44 @@ impl TakoApp {
         });
         self.sidebar.renaming = Some((pid.into(), inp));
         self.sidebar.menu = None;
+        cx.notify();
+    }
+
+    /// Edit a chat's title in place (Enter or clicking away saves, Escape cancels).
+    pub fn start_wt_rename(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(title) = self.threads.iter().find(|t| t.id == id).map(|t| t.title.clone()) else { return };
+        let inp = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        cx.subscribe(&inp, move |this, inp, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                if this.sidebar.renaming_wt.as_ref().is_none_or(|(r, _)| *r != id) {
+                    return;
+                }
+                let v = inp.read(cx).value().trim().to_string();
+                if !v.is_empty() {
+                    if let Some(t) = this.threads.iter_mut().find(|t| t.id == id) {
+                        t.title = v;
+                    }
+                }
+                this.sidebar.renaming_wt = None;
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        inp.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.select_all(window, cx);
+        });
+        self.sidebar.renaming_wt = Some((id, inp));
+        self.sidebar.wt_menu = None;
+        cx.notify();
+    }
+
+    /// Open a chat's right-click menu at `at` (window coordinates).
+    pub fn open_wt_menu(&mut self, id: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.sidebar.wt_menu = Some(WtMenu { id, at, confirm: false });
+        self.sidebar.menu = None;
+        self.sidebar.picker = None;
         cx.notify();
     }
 
@@ -502,6 +567,139 @@ impl TakoApp {
             )
             .child(div().id("threads").flex_1().min_h_0().overflow_y_scroll().pt(px(8.)).pb(px(12.)).children(blocks))
             .children(self.render_batch(cx))
+            .children(self.wt_menu(cx))
+    }
+
+    /// The chat right-click menu, or its delete confirmation.
+    fn wt_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = cx.t();
+        let m = self.sidebar.wt_menu.as_ref()?;
+        let (id, at, confirm) = (m.id, m.at, m.confirm);
+        let th = self.threads.iter().find(|x| x.id == id)?.clone();
+        let path = th.path.clone().filter(|p| !p.is_empty());
+        let item = |key: &'static str, ic: &'static str, label: String, danger: bool| {
+            let c = if danger { t.red } else { t.text };
+            div()
+                .id(SharedString::from(format!("wm-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .px(px(9.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .text_size(px(13.))
+                .text_color(c)
+                .hover(|s| s.bg(t.surface_hover))
+                .child(icon(ic, 14., if danger { t.red } else { t.text_2 }))
+                .child(label)
+        };
+        let sep = || div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(t.border);
+        let mut b = div()
+            .id("wt-menu")
+            .occlude()
+            .w(px(236.))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.panel_solid)
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.sidebar.wt_menu = None;
+                cx.notify();
+            }));
+        if confirm {
+            let changes = self.right.real.get(&id).map(|r| r.changes.len()).unwrap_or(0);
+            let mut notes: Vec<String> = vec![];
+            match &path {
+                Some(p) => {
+                    notes.push(format!("Removes its worktree at {}.", crate::agent::env::tildify(std::path::Path::new(p))));
+                    notes.push(if changes > 0 { format!("{changes} uncommitted change{} will be lost.", if changes > 1 { "s" } else { "" }) } else { "Uncommitted changes are lost.".into() });
+                    notes.push(format!("{} is deleted unless it has commits that aren't pushed.", th.branch));
+                }
+                None => notes.push("Removes this chat.".into()),
+            }
+            if th.running {
+                notes.push("The agent working in it is stopped.".into());
+            }
+            let btn = |key: &'static str, label: &'static str, danger: bool| {
+                div()
+                    .id(SharedString::from(format!("wm-{key}")))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(danger, |d| d.bg(t.red).text_color(white()))
+                    .when(!danger, |d| d.text_color(t.text).hover(|s| s.bg(t.surface_hover)))
+                    .child(label)
+            };
+            b = b
+                .child(div().px(px(9.)).pt(px(6.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).truncate().child(format!("Delete “{}”?", th.title)))
+                .child(div().flex().flex_col().gap(px(3.)).px(px(9.)).pt(px(5.)).pb(px(8.)).text_size(px(12.)).text_color(t.text_2).children(notes))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(6.))
+                        .px(px(5.))
+                        .pb(px(4.))
+                        .child(btn("cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar.wt_menu = None;
+                            cx.notify();
+                        })))
+                        .child(btn("delete", "Delete", true).on_click(cx.listener(move |this, _, _, cx| this.delete_threads(vec![id], cx)))),
+                );
+        } else {
+            let unread = th.unread;
+            let branch = th.branch.clone();
+            b = b
+                .child(item("rename", "edit", "Rename".into(), false).on_click(cx.listener(move |this, _, window, cx| this.start_wt_rename(id, window, cx))))
+                .child(item("unread", "inbox", if unread { "Mark as read" } else { "Mark as unread" }.into(), false).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(t) = this.threads.iter_mut().find(|t| t.id == id) {
+                        t.unread = !unread;
+                    }
+                    this.sidebar.wt_menu = None;
+                    cx.notify();
+                })))
+                .child(sep())
+                .child(item("branch", "branch", "Copy branch name".into(), false).on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+                    this.sidebar.wt_menu = None;
+                    this.show_snack("Copied the branch name".into(), false, cx);
+                })));
+            if let Some(p) = path {
+                let (p1, p2, p3) = (p.clone(), p.clone(), p);
+                b = b
+                    .child(item("path", "doc", "Copy worktree path".into(), false).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(p1.clone()));
+                        this.sidebar.wt_menu = None;
+                        this.show_snack("Copied the worktree path".into(), false, cx);
+                    })))
+                    .child(item("reveal", "folder", "Reveal in Finder".into(), false).on_click(cx.listener(move |this, _, _, cx| {
+                        cx.reveal_path(std::path::Path::new(&p2));
+                        this.sidebar.wt_menu = None;
+                        cx.notify();
+                    })))
+                    .child(item("term", "term", "Open terminal here".into(), false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.sidebar.wt_menu = None;
+                        this.open_thread(id, cx);
+                        let quoted = format!("'{}'", p3.replace('\'', r"'\''"));
+                        this.run_in_terminal("Terminal", &format!("cd {quoted}"), window, cx);
+                    })));
+            }
+            b = b.child(sep()).child(item("del", "trash", "Delete…".into(), true).on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(m) = this.sidebar.wt_menu.as_mut() {
+                    m.confirm = true;
+                }
+                cx.notify();
+            })));
+        }
+        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(b)).with_priority(2).into_any_element())
     }
 
     fn render_batch(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -546,14 +744,14 @@ impl TakoApp {
             if s.confirm_del {
                 return Some(
                     bar()
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).font_weight(FontWeight::MEDIUM).child(format!("Delete {n} worktree{}? Branches and PRs are kept.", if n > 1 { "s" } else { "" })))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).font_weight(FontWeight::MEDIUM).child(format!("Delete {n} chat{} and worktree{}?", if n > 1 { "s" } else { "" }, if n > 1 { "s" } else { "" })))
                         .child(ba("b-cancel", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
                             this.sidebar.confirm_del = false;
                             cx.notify();
                         })))
                         .child(ba("b-delok", "Delete", true).on_click(cx.listener(|this, _, _, cx| {
                             let ids: Vec<usize> = this.sidebar.sel.iter().copied().collect();
-                            this.archive_threads(ids, "Deleted worktrees for", cx)
+                            this.delete_threads(ids, cx)
                         })))
                         .into_any_element(),
                 );
@@ -987,6 +1185,8 @@ impl TakoApp {
         let id = th.id;
         let sel_mode = self.sidebar.sel_mode;
         let selected = self.sidebar.sel.contains(&id);
+        let menu_on = self.sidebar.wt_menu.as_ref().is_some_and(|m| m.id == id);
+        let renaming = self.sidebar.renaming_wt.as_ref().filter(|(r, _)| *r == id).map(|(_, i)| i.clone());
         let pr_c = match th.pr_state {
             PrState::Open => t.green,
             PrState::Merged => rgb(0xb48ae8).into(),
@@ -1006,13 +1206,17 @@ impl TakoApp {
             .gap(px(3.))
             .when(active, |d| d.bg(t.surface_active))
             .when(selected, |d| d.bg(t.accent.opacity(0.11)))
+            .when(menu_on && !active && !selected, |d| d.bg(t.surface_hover))
             .when(!active && !selected, |d| d.hover(|s| s.bg(t.surface_hover)))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.open_wt_menu(id, ev.position, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.sidebar.menu = None;
                 this.sidebar.picker = None;
                 let m = ev.modifiers();
                 if this.sidebar.sel_mode || m.platform || m.control || m.shift {
                     this.toggle_sel(id, m.shift, cx);
+                } else if ev.click_count() >= 2 {
+                    this.start_wt_rename(id, window, cx);
                 } else {
                     this.open_thread(id, cx);
                 }
@@ -1039,7 +1243,26 @@ impl TakoApp {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).truncate().child(th.title.clone()))
+                    .when_some(renaming.clone(), |d, inp| {
+                        // same height as the title, so the row doesn't jump
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(18.))
+                                .mx(px(-4.))
+                                .px(px(4.))
+                                .rounded(px(4.))
+                                .bg(t.surface)
+                                .border_1()
+                                .border_color(t.accent.opacity(0.55))
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(Input::new(&inp).appearance(false).xsmall().text_size(px(13.))),
+                        )
+                    })
+                    .when(renaming.is_none(), |d| d.child(div().flex_1().min_w_0().text_size(px(13.)).truncate().child(th.title.clone())))
                     .when(!th.running && th.unread, |d| d.child(div().size(px(7.)).rounded_full().bg(t.accent)))
                     .when(th.running, |d| d.child(spinner(("wt-spin", id), 11., t.accent)))
                     .when(!th.running, |d| d.child(div().text_size(px(11.5)).text_color(t.text_3).child(if th.ago_min == 0 { "now".to_string() } else { data::ago(th.ago_min) }))),

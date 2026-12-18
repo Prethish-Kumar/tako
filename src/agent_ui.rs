@@ -89,7 +89,9 @@ impl TakoApp {
     }
 
     fn session_config(&self, cwd: PathBuf) -> SessionConfig {
-        SessionConfig { cwd, model: Some(self.ctx.model.to_string()), effort: Some(self.ctx.effort.to_string()), access: Access::from_id(self.ctx.access) }
+        // empty: omp's own default
+        let model = Some(self.ctx.model.clone()).filter(|m| !m.is_empty());
+        SessionConfig { cwd, model, effort: Some(self.ctx.effort.to_string()), access: Access::from_id(self.ctx.access) }
     }
 
     /// Mirror a live chat's transcript into the feed and its running state into the sidebar.

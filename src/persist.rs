@@ -103,7 +103,7 @@ impl TakoApp {
             ctx: BTreeMap::from([
                 ("access".into(), self.ctx.access.into()),
                 ("env".into(), self.ctx.env.into()),
-                ("model".into(), self.ctx.model.into()),
+                ("model".into(), self.ctx.model.clone()),
                 ("effort".into(), self.ctx.effort.into()),
                 ("project".into(), self.ctx.project.clone()),
                 ("branch".into(), self.ctx.branch.clone()),
@@ -212,8 +212,9 @@ impl TakoApp {
         if let Some(v) = c.get("env") {
             self.ctx.env = crate::ctx::env(v).id;
         }
-        if let Some(v) = c.get("model").and_then(|v| crate::ctx::MODELS.iter().find(|m| m.0 == v)) {
-            self.ctx.model = v.0;
+        // an omp selector ("provider/id"); names from before the catalog ("Opus 5.5") are dropped
+        if let Some(v) = c.get("model").filter(|v| v.contains('/')) {
+            self.ctx.model = v.clone();
         }
         if let Some(v) = c.get("effort").and_then(|v| pick(crate::ctx::EFFORT, v)) {
             self.ctx.effort = v;

@@ -1,4 +1,5 @@
 #![allow(dead_code, unused_imports)]
+mod accounts;
 mod agent;
 mod agent_ui;
 mod agents_panel;

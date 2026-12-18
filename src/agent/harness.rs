@@ -39,7 +39,7 @@ impl Access {
 pub struct SessionConfig {
     /// Absolute path the agent works in (the chat's worktree).
     pub cwd: PathBuf,
-    /// The composer's model name ("Opus 5.5", …); each harness maps it to its own ids.
+    /// The model as omp names it ("anthropic/claude-opus-5-5"); None keeps omp's default.
     pub model: Option<String>,
     /// The composer's effort ("Low" … "Max").
     pub effort: Option<String>,
@@ -225,7 +225,7 @@ fn omp_args(cfg: &SessionConfig) -> Vec<String> {
         }
         .to_string(),
     ];
-    if let Some(m) = cfg.model.as_deref().and_then(omp_model) {
+    if let Some(m) = cfg.model.as_deref().filter(|m| !m.is_empty()) {
         a.push("--model".into());
         a.push(m.into());
     }
@@ -234,20 +234,6 @@ fn omp_args(cfg: &SessionConfig) -> Vec<String> {
         a.push(e.into());
     }
     a
-}
-
-/// The composer's model names → omp's fuzzy model ids. Unknown names keep omp's default.
-fn omp_model(name: &str) -> Option<&'static str> {
-    let n = name.to_lowercase();
-    if n.starts_with("opus") {
-        Some("opus")
-    } else if n.starts_with("sonnet") {
-        Some("sonnet")
-    } else if n.starts_with("haiku") {
-        Some("haiku")
-    } else {
-        None
-    }
 }
 
 fn omp_thinking(effort: &str) -> Option<&'static str> {

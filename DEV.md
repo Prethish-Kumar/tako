@@ -80,10 +80,25 @@ Code:
   - `feed.rs` — builds the chat transcript (`Vec<Block>`) from events.
   - `workspace.rs` — open / clone / init repos, create / remove worktrees, copy-on-write caches.
   - `git.rs` — status with line counts, stage, commit, push, `gh` PRs. All non-interactive.
+  - `omp.rs` — omp's model catalog (`omp models --json`, default from `omp config get modelRoles`),
+    usage limits per account (`omp usage --json`), provider sign-in through `omp --mode rpc`
+    (`get_login_providers`, `login`, `logout`) and `omp config get/set`.
   - `env.rs` — finds `omp` / `git` / `gh` from a GUI app (adds ~/.bun/bin, /opt/homebrew/bin, …);
     `TAKO_OMP=/path/to/omp` etc. override; `TAKO_AGENT_LOG=1` logs protocol traffic to stderr.
 - `src/agent_ui.rs` — the app side: starting real chats, pumping events into the feed,
   permission cards, the real source-control panel, adding projects.
+- `src/accounts.rs` — the catalog behind the model chip, and connecting providers from
+  Settings → Models & usage. A sign-in opens the browser (`open_url`) and asks for a code or
+  API key in Settings when omp wants one; providers omp's RPC can't drive fall back to
+  `omp login <id>` in a terminal tab. Credentials live in omp's store, so a login in any
+  terminal shows up after **Refresh**. Scripted: `connect:<provider>`. The model menu lists only
+  models of providers you're signed in to, filtered by provider / thinking / images / 1M context.
+- `src/overlays/usage.rs` — the rail's usage rings and popover, from `omp usage`: per account its
+  windows and resets, the account in use (omp's `active` account). Picking another writes it to
+  omp's `auth.accountPolicies` at priority 1; the switch toggles `retry.usageAwareFallback`.
 
 Access chip → agent: **Full access** runs omp with `--approval-mode yolo`; **Ask before edits**
 shows each write / command as a card with the agent's options; **Read-only** refuses them.
+
+Model chip → agent: the exact omp selector (`--model amazon-bedrock/anthropic.claude-…`); nothing
+picked means omp's default (`modelRoles.default`). The model applies when a session starts.

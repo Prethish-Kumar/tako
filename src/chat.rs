@@ -119,9 +119,6 @@ pub struct ChatState {
     /// Esc closed the "/" menu; it reopens once the "/" is deleted.
     pub slash_closed: bool,
     pub slash_scroll: ScrollHandle,
-    /// A picked command shown as a chip in front of the composer's text (chat, Home).
-    pub token_chat: Option<crate::agent::harness::Command>,
-    pub token_home: Option<crate::agent::harness::Command>,
 }
 
 /// The "Setting up worktree" strip's state. `label: None` is the demo, which runs on a timer;
@@ -142,7 +139,7 @@ impl ChatState {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Ask for follow-up changes"));
         cx.subscribe_in(&input, window, |this: &mut TakoApp, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
-                this.slash_changed(false, window, cx);
+                this.slash_changed(false, cx);
             }
             if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
                 let i = this.chat.slash_sel;
@@ -158,7 +155,7 @@ impl ChatState {
         let home_input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Ask anything, @ to mention…"));
         cx.subscribe_in(&home_input, window, |this: &mut TakoApp, _, ev: &InputEvent, window, cx| {
             if let InputEvent::Change = ev {
-                this.slash_changed(true, window, cx);
+                this.slash_changed(true, cx);
             }
             if let InputEvent::PressEnter { secondary: false, shift: false } = ev {
                 let i = this.chat.slash_sel;
@@ -194,8 +191,6 @@ impl ChatState {
             slash_sel: 0,
             slash_closed: false,
             slash_scroll: ScrollHandle::new(),
-            token_chat: None,
-            token_home: None,
             tab_scrolled_to: None,
             pending_send: false,
         }
@@ -343,12 +338,8 @@ impl TakoApp {
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let home = self.view == crate::app::View::Home;
         let input = if home { self.home_input() } else { self.chat.input.clone() };
-        let typed = input.read(cx).value().trim().to_string();
-        let token = self.slash_token(home).clone();
-        let text = match &token {
-            Some(c) => format!("/{} {typed}", c.name).trim_end().to_string(),
-            None => typed,
-        };
+        // chips are part of the text ("/skill:debug"), so it goes as typed
+        let text = input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
@@ -360,11 +351,9 @@ impl TakoApp {
                 return; // keep what was typed
             };
             self.ctx.project = id;
-            *self.slash_token(home) = None;
             input.update(cx, |s, cx| s.set_value("", window, cx));
             self.start_real_chat(root, text, window, cx);
         } else if self.thread().is_real() {
-            *self.slash_token(home) = None;
             input.update(cx, |s, cx| s.set_value("", window, cx));
             let id = self.active;
             self.send_real(id, text, cx);
@@ -889,9 +878,7 @@ impl TakoApp {
         let t = cx.t();
         let running = !home && self.chat.running;
         let input = if home { self.chat.home_input.clone() } else { self.chat.input.clone() };
-        let empty = input.read(cx).value().is_empty();
-        let token = if home { self.chat.token_home.clone() } else { self.chat.token_chat.clone() };
-        let ready = !input.read(cx).value().trim().is_empty() || token.is_some();
+        let ready = !input.read(cx).value().trim().is_empty();
         let send_bg = if running || ready { t.text } else { t.surface_active };
         let send_fg = if running || ready { t.bg } else { t.text_3 };
         // Record where this composer is laid out (unshifted) and, during a page switch,
@@ -927,36 +914,25 @@ impl TakoApp {
                             .pb(px(12.))
                             .pl(px(16.))
                             .child({
-                                let field = div().flex_1().min_w_0().child(Textarea::new(&input).appearance(false).bordered(false).text_size(px(15.)).p_0());
-                                let d = div()
-                                    .min_h(px(44.))
-                                    .text_size(px(15.))
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(8.))
-                                    .when_some(token.clone(), |d, c| {
-                                        d.child(
-                                            div()
-                                                .id("slash-token")
-                                                // The pill is shorter than the input's first line; center it
-                                                // on that line so it sits inline with the text (not riding high).
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .h(px(32.))
-                                                .child(crate::slash::command_chip(&c.name, t))
-                                                .tooltip({
-                                                    let tip = if c.hint.is_empty() || c.is_skill() { c.description.clone() } else { format!("{} — {}", c.description, c.hint) };
-                                                    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    *this.slash_token(home) = None;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .child(field);
-                                self.slash_keys(d, home, slash_open, token.is_some() && empty, cx)
+                                let app = cx.entity().downgrade();
+                                let textarea = Textarea::new(&input).appearance(false).bordered(false).text_size(px(15.)).p_0().token(move |tok, _, cx| {
+                                    let t = cx.t();
+                                    let name = tok.token().id().clone();
+                                    let tip = app.upgrade().and_then(|a| {
+                                        let c = a.read(cx).slash_commands(home).iter().find(|c| c.name == name.as_ref())?;
+                                        Some(if c.hint.is_empty() || c.is_skill() { c.description.clone() } else { format!("{} — {}", c.description, c.hint) })
+                                    });
+                                    crate::slash::command_chip(&name, t)
+                                        .h(tok.line_height())
+                                        .max_w(tok.available_width())
+                                        .when(tok.is_selected(), |d| d.bg(t.accent.opacity(0.32)))
+                                        .id("slash-token")
+                                        .when_some(tip.filter(|s| !s.is_empty()), |d, tip| {
+                                            d.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                                        })
+                                });
+                                let d = div().min_h(px(44.)).text_size(px(15.)).child(textarea);
+                                self.slash_keys(d, home, slash_open, cx)
                             })
                             .child(
                                 div()
@@ -1119,15 +1095,21 @@ fn block_view(b: &Block, key: usize, opened: &HashSet<usize>, t: Theme, cx: &mut
                     .px(px(18.))
                     .py(px(12.))
                     .line_height(relative(1.6))
-                    .map(|d| match crate::slash::split_command(text) {
-                        Some((name, args)) => d
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(crate::slash::command_chip(name, t))
-                            .when(!args.is_empty(), |d| d.child(args.to_string())),
-                        None => d.child(text.clone()),
+                    .map(|d| {
+                        // chips where the agent runs them, the text around them as typed
+                        let spans = crate::slash::chip_spans(text);
+                        if spans.is_empty() {
+                            return d.child(text.clone());
+                        }
+                        let mut d = d.flex().flex_wrap().items_center().gap(px(8.));
+                        let mut at = 0;
+                        for (r, name) in spans {
+                            let before = text[at..r.start].trim();
+                            d = d.when(!before.is_empty(), |d| d.child(before.to_string())).child(crate::slash::command_chip(name, t));
+                            at = r.end;
+                        }
+                        let rest = text[at..].trim();
+                        d.when(!rest.is_empty(), |d| d.child(rest.to_string()))
                     }),
             )
             .into_any_element(),

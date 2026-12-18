@@ -236,10 +236,11 @@ fn harness_args_and_registry() {
     let reg = super::harness::registry();
     assert_eq!(reg[0].id(), "omp");
     assert!(super::harness::find("omp").is_some());
-    let cfg = SessionConfig { cwd: "/tmp".into(), model: Some("Opus 5.5".into()), effort: Some("High".into()), access: Access::Ask };
+    let cfg = SessionConfig { cwd: "/tmp".into(), model: Some("amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0".into()), effort: Some("High".into()), access: Access::Ask };
     let a = (super::harness::OMP.extra_args)(&cfg);
-    assert_eq!(a, ["--approval-mode", "always-ask", "--model", "opus", "--thinking", "high"]);
-    let cfg = SessionConfig { model: Some("Codex".into()), effort: None, access: Access::Full, ..cfg };
+    assert_eq!(a, ["--approval-mode", "always-ask", "--model", "amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0", "--thinking", "high"]);
+    // no model: omp's own default
+    let cfg = SessionConfig { model: None, effort: None, access: Access::Full, ..cfg };
     assert_eq!((super::harness::OMP.extra_args)(&cfg), ["--approval-mode", "yolo"]);
 }
 

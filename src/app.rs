@@ -176,6 +176,7 @@ pub struct TakoApp {
     pub overlays: OverlayState,
     pub scene: SceneState,
     pub ctx: crate::ctx::CtxState,
+    pub accounts: crate::accounts::AccountsState,
     animating_theme: bool,
     labels_seen: Vec<(String, String, u32)>,
     pub persist_last: Option<crate::persist::Saved>,
@@ -206,6 +207,7 @@ impl TakoApp {
             overlays: OverlayState::new(window, cx),
             scene: SceneState::new(),
             ctx: crate::ctx::CtxState::new(),
+            accounts: crate::accounts::AccountsState::new(window, cx),
             threads,
             animating_theme: false,
             labels_seen: vec![],
@@ -216,6 +218,9 @@ impl TakoApp {
         };
         s.chat.load(&s.threads, s.active);
         s.restore_state(cx);
+        s.refresh_models(cx);
+        s.refresh_providers(window, cx); // which providers you're signed in to: the model menu shows only theirs
+        s.refresh_usage(false, cx);
         // Shortcuts dispatch along the focused element's path; start with the app root focused.
         window.focus(&s.focus, cx);
         if s.pages.settings.startup == "chats" {
@@ -263,13 +268,24 @@ impl TakoApp {
             }
             "newtab" => self.open_tab(crate::chat::TabKind::NewTab, "New Tab", cx),
             "slash" => {
-                let home = self.view == View::Home;
-                let name = if v.is_empty() { "skill:debug".to_string() } else { v.to_string() };
-                *self.slash_token(home) = Some(crate::agent::harness::Command { name, description: String::new(), hint: String::new() });
-            }
-            "type" => {
+                // a picked chip at the caret, as from the "/" menu
                 let inp = if self.view == View::Home { self.home_input() } else { self.chat.input.clone() };
-                inp.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
+                let name = if v.is_empty() { "skill:debug" } else { v };
+                inp.update(cx, |s, cx| {
+                    if s.replace_with_token(crate::slash::chip_token(name), window, cx).is_ok() {
+                        s.insert(" ", window, cx);
+                    }
+                });
+            }
+            // snapshots don't load the saved command list: "cmds:skill:debug,compact"
+            "cmds" => self.chat.commands = v.split(',').map(|name| crate::agent::harness::Command { name: name.to_string(), description: String::new(), hint: String::new() }).collect(),
+            // sign in to an omp provider: "connect:deepseek"
+            "connect" => self.connect_provider(v.to_string(), window, cx),
+            "type" => {
+                let home = self.view == View::Home;
+                let inp = if home { self.home_input() } else { self.chat.input.clone() };
+                inp.update(cx, |s, cx| s.insert(v.to_string(), window, cx));
+                self.slash_changed(home, cx); // `insert` is silent; typing isn't
             }
             "branch" => self.ctx.branch = v.to_string(),
             "project" => self.ctx.project = v.to_string(),

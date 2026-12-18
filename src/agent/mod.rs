@@ -6,6 +6,7 @@
 //!   `Event`), plus the registry of known agents.
 //! - `acp` — a client for the Agent Client Protocol. omp runs through it today; Claude Code and
 //!   Codex (via their ACP adapters) are one registry entry each.
+//! - `omp` — omp's model catalog, and signing in to model providers through it.
 //! - `workspace` — projects on disk and per-chat git worktrees (with copy-on-write build caches).
 //! - `git` — status / stage / commit / push, and pull requests through `gh`.
 //! - `env` — finding command-line tools from a GUI app, which doesn't inherit the shell's PATH.
@@ -15,6 +16,7 @@ pub mod env;
 pub mod feed;
 pub mod git;
 pub mod harness;
+pub mod omp;
 pub mod workspace;
 
 #[cfg(test)]

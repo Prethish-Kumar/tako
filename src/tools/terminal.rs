@@ -21,6 +21,13 @@ impl TakoApp {
         v.read(cx).run(&cmd);
     }
 
+    /// Open a terminal tab named `name` and run `cmd` in it.
+    pub fn run_in_terminal(&mut self, name: &str, cmd: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab(crate::chat::TabKind::Terminal, name, cx);
+        let id = self.chat.active_tab;
+        self.term_run(id, cmd.to_string(), window, cx);
+    }
+
     pub(super) fn render_terminal(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Transparent: the chat pane's blurred backdrop (bleed) shows through, as in the chat.
         let v = self.ensure_term(tab.id, window, cx);

@@ -57,12 +57,6 @@ pub const ENVS: &[EnvGroup] = &[
         ],
     },
 ];
-pub const MODELS: &[(&str, &str)] = &[
-    ("Opus 5.5", "Most capable · best for large changes"),
-    ("Sonnet 5.5", "Fast and strong · everyday work"),
-    ("Haiku 5.5", "Fastest · small edits and questions"),
-    ("Codex", "Alternative agent"),
-];
 pub const EFFORT: &[&str] = &["Low", "Medium", "High", "Max"];
 
 pub fn env(id: &str) -> &'static Env {
@@ -74,7 +68,8 @@ pub struct CtxState {
     pub env: &'static str,
     pub project: String,
     pub branch: String,
-    pub model: &'static str,
+    /// The picked model's omp selector ("anthropic/claude-opus-5-5"); empty = omp's default.
+    pub model: String,
     pub effort: &'static str,
     pub open: Option<&'static str>,
     pub opened_at: Instant,
@@ -90,7 +85,7 @@ impl CtxState {
             env: "local",
             project: String::new(),
             branch: "main".into(),
-            model: "Opus 5.5",
+            model: String::new(),
             effort: "High",
             open: None,
             opened_at: Instant::now(),
@@ -139,14 +134,30 @@ impl TakoApp {
         self.ctx.open = Some(k);
         self.ctx.opened_at = Instant::now();
         self.ctx.query = None;
-        if k == "project" || k == "branch" {
-            let q = cx.new(|cx| InputState::new(window, cx).placeholder(if k == "project" { "Switch project" } else { "Find or create a branch" }));
+        if k == "project" || k == "branch" || k == "model" {
+            if k == "model" {
+                // a sign-in in a terminal may have added some
+                self.refresh_models(cx);
+                self.refresh_providers(window, cx);
+            }
+            let placeholder = match k {
+                "project" => "Switch project",
+                "branch" => "Find or create a branch",
+                _ => "Find a model",
+            };
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe(&q, |this, q, ev: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     let v = q.read(cx).value().trim().to_string();
                     let k = this.ctx.open;
                     match k {
                         Some("branch") if !v.is_empty() => this.ctx_set("branch", v, cx),
+                        Some("model") => {
+                            let sel = this.model_matches(&v).first().map(|m| m.selector.clone());
+                            if let Some(sel) = sel {
+                                this.ctx_set("model", sel, cx);
+                            }
+                        }
                         Some("project") => {
                             if let Some(p) = this.projects.iter().find(|p| p.name.to_lowercase().contains(&v.to_lowercase())) {
                                 let id = p.id.to_string();
@@ -168,7 +179,7 @@ impl TakoApp {
     pub fn ctx_set(&mut self, k: &str, v: String, cx: &mut Context<Self>) {
         match k {
             "access" => self.ctx.access = ACCESS.iter().find(|a| a.id == v).map(|a| a.id).unwrap_or("full"),
-            "model" => self.ctx.model = MODELS.iter().find(|m| m.0 == v).map(|m| m.0).unwrap_or("Opus 5.5"),
+            "model" => self.ctx.model = v,
             "effort" => {
                 self.ctx.effort = EFFORT.iter().find(|e| **e == v).copied().unwrap_or("High");
                 cx.notify();
@@ -313,7 +324,7 @@ impl TakoApp {
             .child(
                 chip("model")
                     .child(icon("spark", 14., t.accent))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.ctx.model))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.model_label()))
                     .child(div().text_color(t.text_3).child(self.ctx.effort)),
             )
     }
@@ -470,17 +481,95 @@ impl TakoApp {
                 body = body.child(list);
             }
             _ => {
-                body = body.child(head("Model"));
-                for (m, sub) in MODELS {
-                    let on = self.ctx.model == *m;
-                    body = body.child(
-                        row(SharedString::from(format!("m-{m}")), on, false)
+                if let Some(qe) = &self.ctx.query {
+                    body = body.child(search(qe));
+                }
+                // filters: one connected provider or all, and what the model can do
+                let f = self.accounts.filter.clone();
+                let pill = |id: SharedString, label: String, on: bool| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .text_size(px(11.5))
+                        .when(on, |d| d.bg(t.accent.opacity(0.16)).border_color(t.accent.opacity(0.45)).text_color(t.text))
+                        .when(!on, |d| d.border_color(t.border).text_color(t.text_2).hover(|s| s.bg(t.surface_hover)))
+                        .child(label)
+                };
+                let mut pills = div().flex().flex_wrap().gap(px(5.)).px(px(6.)).pb(px(6.));
+                pills = pills.child(pill("mf-all".into(), "All".into(), f.provider.is_none()).on_click(cx.listener(|this, _, _, cx| {
+                    this.accounts.filter.provider = None;
+                    cx.notify();
+                })));
+                for p in self.model_providers() {
+                    let v = p.to_string();
+                    pills = pills.child(pill(SharedString::from(format!("mf-p-{p}")), p.to_string(), f.provider.as_deref() == Some(p)).on_click(cx.listener(move |this, _, _, cx| {
+                        let fp = &mut this.accounts.filter.provider;
+                        *fp = if fp.as_deref() == Some(v.as_str()) { None } else { Some(v.clone()) };
+                        cx.notify();
+                    })));
+                }
+                pills = pills
+                    .child(pill("mf-think".into(), "Thinking".into(), f.thinking).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.thinking ^= true;
+                        cx.notify();
+                    })))
+                    .child(pill("mf-img".into(), "Images".into(), f.images).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.images ^= true;
+                        cx.notify();
+                    })))
+                    .child(pill("mf-long".into(), "1M context".into(), f.long).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.long ^= true;
+                        cx.notify();
+                    })));
+                body = body.child(pills);
+                let cur = self.model_selector().map(str::to_string);
+                // a fixed height: filtering mustn't resize the popover (it would flip above/below
+                // the chip under the pointer); keeps the footer inside its 460px too
+                let mut list = div().id("model-list").flex().flex_col().h(px(230.)).overflow_y_scroll();
+                let mut provider = "";
+                let mut n = 0;
+                for m in self.model_matches(&q) {
+                    if m.provider != provider {
+                        provider = &m.provider;
+                        list = list.child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_3).pt(px(10.)).px(px(10.)).pb(px(4.)).child(tracked(&provider.to_uppercase(), 11., 0.06)));
+                    }
+                    n += 1;
+                    let on = cur.as_deref() == Some(m.selector.as_str());
+                    let sel = m.selector.clone();
+                    let id = m.selector.split_once('/').map_or(m.selector.as_str(), |(_, id)| id);
+                    let id = match m.context {
+                        0 => id.to_string(),
+                        c if c >= 1_000_000 => format!("{id} · {}M", c / 1_000_000),
+                        c => format!("{id} · {}K", c / 1000),
+                    };
+                    list = list.child(
+                        row(SharedString::from(format!("m-{}", m.selector)), on, false)
                             .child(icon("spark", 16., t.accent))
-                            .child(txt((*m).into_any_element(), Some((*sub).into())))
+                            .child(txt(m.name.clone().into_any_element(), Some(id)))
                             .children(check(on))
-                            .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("model", (*m).into(), cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("model", sel.clone(), cx))),
                     );
                 }
+                let a = &self.accounts;
+                let filtered = f != Default::default() || !q.trim().is_empty();
+                let empty = if n > 0 {
+                    None
+                } else if let Some(e) = a.models_error.as_ref().or(a.error.as_ref()) {
+                    Some(e.clone())
+                } else if (a.models_loading && a.models.is_empty()) || !a.providers_known {
+                    Some("Loading your providers' models…".to_string())
+                } else if self.model_providers().is_empty() {
+                    Some("No models yet: connect a provider".to_string())
+                } else if filtered {
+                    Some("No model matches these filters".to_string())
+                } else {
+                    Some("No models".to_string())
+                };
+                body = body.child(list.when_some(empty, |d, s| d.child(div().px(px(10.)).py(px(10.)).text_size(px(12.5)).text_color(t.text_3).child(s))));
                 body = body.child(head("Effort")).child(div().flex().gap(px(2.)).p(px(3.)).mt(px(2.)).mx(px(6.)).mb(px(6.)).rounded(px(8.)).bg(t.surface).children(EFFORT.iter().map(|e| {
                     let on = self.ctx.effort == *e;
                     div()
@@ -496,6 +585,26 @@ impl TakoApp {
                         .child(*e)
                         .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("effort", (*e).into(), cx)))
                 })));
+                body = body.child(
+                    div().flex().gap(px(4.)).border_t_1().border_color(t.border).mt(px(6.)).pt(px(6.)).child(
+                        div()
+                            .id("m-connect")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .text_size(px(12.5))
+                            .text_color(t.text_2)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.text))
+                            .child(icon("plus", 13., t.text_2))
+                            .child("Connect a provider…")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_provider_settings(cx))),
+                    ),
+                );
             }
         }
         let _ = leak;

@@ -1,8 +1,14 @@
-//! Composer context: access · machine · project · branch · model chips, each
+//! Composer context: agent · access · machine · project · branch · model chips, each
 //! opening a popover menu (port of the mock's COMPOSER CONTEXT), plus the
 //! app-wide toast.
 
-use crate::{app::{TakoApp, View}, pix::pix, theme::ActiveTheme, ui::*};
+use crate::{
+    agent::harness::{self, Harness},
+    app::{TakoApp, View},
+    pix::pix,
+    theme::ActiveTheme,
+    ui::*,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
@@ -57,12 +63,6 @@ pub const ENVS: &[EnvGroup] = &[
         ],
     },
 ];
-pub const MODELS: &[(&str, &str)] = &[
-    ("Opus 5.5", "Most capable · best for large changes"),
-    ("Sonnet 5.5", "Fast and strong · everyday work"),
-    ("Haiku 5.5", "Fastest · small edits and questions"),
-    ("Codex", "Alternative agent"),
-];
 pub const EFFORT: &[&str] = &["Low", "Medium", "High", "Max"];
 
 pub fn env(id: &str) -> &'static Env {
@@ -70,11 +70,14 @@ pub fn env(id: &str) -> &'static Env {
 }
 
 pub struct CtxState {
+    /// The coding agent new chats start (`agent::harness` id); "" = the first one installed.
+    pub agent: &'static str,
     pub access: &'static str,
     pub env: &'static str,
     pub project: String,
     pub branch: String,
-    pub model: &'static str,
+    /// The picked model's omp selector ("anthropic/claude-opus-5-5"); empty = omp's default.
+    pub model: String,
     pub effort: &'static str,
     pub open: Option<&'static str>,
     pub opened_at: Instant,
@@ -86,11 +89,12 @@ pub struct CtxState {
 impl CtxState {
     pub fn new() -> Self {
         CtxState {
+            agent: "",
             access: "full",
             env: "local",
-            project: "tako".into(),
+            project: String::new(),
             branch: "main".into(),
-            model: "Opus 5.5",
+            model: String::new(),
             effort: "High",
             open: None,
             opened_at: Instant::now(),
@@ -126,6 +130,10 @@ impl TakoApp {
     pub fn ctx_project(&self) -> String {
         if self.view == View::Home { self.ctx.project.clone() } else { self.thread().repo.clone() }
     }
+    /// The agent shown on the agent chip: on Home the one new chats get, in a chat its own.
+    pub fn ctx_agent(&self) -> Option<&'static dyn Harness> {
+        if self.view == View::Home || self.thread().path.is_none() { harness::pick(self.ctx.agent) } else { self.chat_harness(self.active) }
+    }
     pub fn ctx_branch(&self) -> String {
         if self.view == View::Home { self.ctx.branch.clone() } else { self.thread().branch.clone() }
     }
@@ -139,14 +147,30 @@ impl TakoApp {
         self.ctx.open = Some(k);
         self.ctx.opened_at = Instant::now();
         self.ctx.query = None;
-        if k == "project" || k == "branch" {
-            let q = cx.new(|cx| InputState::new(window, cx).placeholder(if k == "project" { "Switch project" } else { "Find or create a branch" }));
+        if k == "project" || k == "branch" || k == "model" {
+            if k == "model" {
+                // a sign-in in a terminal may have added some
+                self.refresh_models(cx);
+                self.refresh_providers(window, cx);
+            }
+            let placeholder = match k {
+                "project" => "Switch project",
+                "branch" => "Find or create a branch",
+                _ => "Find a model",
+            };
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe(&q, |this, q, ev: &InputEvent, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     let v = q.read(cx).value().trim().to_string();
                     let k = this.ctx.open;
                     match k {
                         Some("branch") if !v.is_empty() => this.ctx_set("branch", v, cx),
+                        Some("model") => {
+                            let sel = this.model_matches(&v).first().map(|m| m.selector.clone());
+                            if let Some(sel) = sel {
+                                this.ctx_set("model", sel, cx);
+                            }
+                        }
                         Some("project") => {
                             if let Some(p) = this.projects.iter().find(|p| p.name.to_lowercase().contains(&v.to_lowercase())) {
                                 let id = p.id.to_string();
@@ -167,8 +191,17 @@ impl TakoApp {
 
     pub fn ctx_set(&mut self, k: &str, v: String, cx: &mut Context<Self>) {
         match k {
+            "agent" => {
+                let Some(h) = harness::find(&v).filter(|h| harness::installed(*h).is_some()) else { return };
+                self.ctx.agent = h.id();
+                // a chat keeps the agent it started with; the pick is for the next one
+                let current = if self.view == View::Home { None } else { self.ctx_agent() };
+                if current.is_some_and(|c| c.id() != h.id()) {
+                    self.toast(format!("New chats will use {}", h.name()), cx);
+                }
+            }
             "access" => self.ctx.access = ACCESS.iter().find(|a| a.id == v).map(|a| a.id).unwrap_or("full"),
-            "model" => self.ctx.model = MODELS.iter().find(|m| m.0 == v).map(|m| m.0).unwrap_or("Opus 5.5"),
+            "model" => self.ctx.model = v,
             "effort" => {
                 self.ctx.effort = EFFORT.iter().find(|e| **e == v).copied().unwrap_or("High");
                 cx.notify();
@@ -260,6 +293,7 @@ impl TakoApp {
         };
         let sep = || div().flex().flex_none().items_center().child(icon("chev-r", 12., t.text_3));
         let a = ACCESS.iter().find(|a| a.id == self.ctx.access).unwrap();
+        let agent = self.ctx_agent().map_or("No agent", |h| h.name());
         let e = env(self.ctx.env);
         let pid = self.ctx_project();
         let p = self.projects.iter().find(|p| p.id == pid).cloned();
@@ -272,23 +306,49 @@ impl TakoApp {
             .py(px(7.))
             .text_size(px(13.))
             .overflow_hidden()
-            .child(chip("access").child(icon(a.icon, 14., t.text_2)).child(a.name))
+            // Access · machine · project · branch share the left space and ellipsize as it
+            // runs out (machine/branch matter mostly when starting a chat); the model chip is
+            // pinned on the right so it never scrolls off.
             .child(
-                chip("env")
-                    .child(icon(e.icon, 14., t.text_2))
-                    .child(e.short.unwrap_or(e.name))
-                    .when(self.ctx.vm_boot, |d| d.child(spinner("vm-boot", 12., t.text_3)))
-                    .when(!self.ctx.vm_boot && e.vm, |d| d.child(div().size(px(6.)).rounded_full().bg(t.green))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(chip("agent").child(icon("bot", 14., t.text_2)).child(agent))
+                    .child(chip("access").child(icon(a.icon, 14., t.text_2)).child(a.name))
+                    .child(
+                        chip("env")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .child(icon(e.icon, 14., t.text_2))
+                            .child(div().min_w_0().truncate().child(e.short.unwrap_or(e.name)))
+                            .when(self.ctx.vm_boot, |d| d.child(spinner("vm-boot", 12., t.text_3)))
+                            .when(!self.ctx.vm_boot && e.vm, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.green))),
+                    )
+                    .child(sep())
+                    .child(
+                        chip("project")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .when_some(p.clone(), |d, p| d.child(pix(p.icon, 14.)))
+                            .child(div().min_w_0().truncate().child(p.map(|p| p.name.to_string()).unwrap_or(pid))),
+                    )
+                    .child(sep())
+                    .child(
+                        chip("branch")
+                            .flex_shrink(1.)
+                            .min_w_0()
+                            .child(icon("branch", 14., t.text_2))
+                            .child(div().min_w_0().truncate().child(branch)),
+                    ),
             )
-            .child(sep())
-            .child(chip("project").when_some(p.clone(), |d, p| d.child(pix(p.icon, 14.))).child(p.map(|p| p.name.to_string()).unwrap_or(pid)))
-            .child(sep())
-            .child(chip("branch").child(icon("branch", 14., t.text_2)).child(div().whitespace_nowrap().child(branch)))
-            .child(div().flex_1().min_w(px(8.)))
             .child(
                 chip("model")
                     .child(icon("spark", 14., t.accent))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.ctx.model))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(self.model_label()))
                     .child(div().text_color(t.text_3).child(self.ctx.effort)),
             )
     }
@@ -354,6 +414,29 @@ impl TakoApp {
 
         let mut body = div().flex().flex_col();
         match k {
+            "agent" => {
+                body = body.child(head("Agent"));
+                let cur = self.ctx_agent().map(|h| h.id());
+                for h in harness::registry() {
+                    let on = cur == Some(h.id());
+                    let installed = harness::installed(h);
+                    let sub = match &installed {
+                        Some(p) => crate::agent::env::tildify(p),
+                        None => format!("Not installed · {}", h.install_hint()),
+                    };
+                    let id = h.id();
+                    body = body.child(
+                        row(SharedString::from(format!("ag-{id}")), on, installed.is_none())
+                            .child(icon("bot", 16., t.text_2))
+                            .child(txt(h.name().into_any_element(), Some(sub)))
+                            .children(check(on))
+                            .when(installed.is_some(), |d| d.on_click(cx.listener(move |this, _, _, cx| this.ctx_set("agent", id.into(), cx)))),
+                    );
+                }
+                if self.view != View::Home && self.thread().path.is_some() {
+                    body = body.child(div().text_size(px(11.5)).text_color(t.text_3).px(px(10.)).pt(px(4.)).pb(px(6.)).child("This chat keeps its agent; a pick here applies to new chats."));
+                }
+            }
             "access" => {
                 body = body.child(head("Permissions"));
                 for a in ACCESS {
@@ -445,17 +528,95 @@ impl TakoApp {
                 body = body.child(list);
             }
             _ => {
-                body = body.child(head("Model"));
-                for (m, sub) in MODELS {
-                    let on = self.ctx.model == *m;
-                    body = body.child(
-                        row(SharedString::from(format!("m-{m}")), on, false)
+                if let Some(qe) = &self.ctx.query {
+                    body = body.child(search(qe));
+                }
+                // filters: one connected provider or all, and what the model can do
+                let f = self.accounts.filter.clone();
+                let pill = |id: SharedString, label: String, on: bool| {
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .px(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .border_1()
+                        .text_size(px(11.5))
+                        .when(on, |d| d.bg(t.accent.opacity(0.16)).border_color(t.accent.opacity(0.45)).text_color(t.text))
+                        .when(!on, |d| d.border_color(t.border).text_color(t.text_2).hover(|s| s.bg(t.surface_hover)))
+                        .child(label)
+                };
+                let mut pills = div().flex().flex_wrap().gap(px(5.)).px(px(6.)).pb(px(6.));
+                pills = pills.child(pill("mf-all".into(), "All".into(), f.provider.is_none()).on_click(cx.listener(|this, _, _, cx| {
+                    this.accounts.filter.provider = None;
+                    cx.notify();
+                })));
+                for p in self.model_providers() {
+                    let v = p.to_string();
+                    pills = pills.child(pill(SharedString::from(format!("mf-p-{p}")), p.to_string(), f.provider.as_deref() == Some(p)).on_click(cx.listener(move |this, _, _, cx| {
+                        let fp = &mut this.accounts.filter.provider;
+                        *fp = if fp.as_deref() == Some(v.as_str()) { None } else { Some(v.clone()) };
+                        cx.notify();
+                    })));
+                }
+                pills = pills
+                    .child(pill("mf-think".into(), "Thinking".into(), f.thinking).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.thinking ^= true;
+                        cx.notify();
+                    })))
+                    .child(pill("mf-img".into(), "Images".into(), f.images).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.images ^= true;
+                        cx.notify();
+                    })))
+                    .child(pill("mf-long".into(), "1M context".into(), f.long).on_click(cx.listener(|this, _, _, cx| {
+                        this.accounts.filter.long ^= true;
+                        cx.notify();
+                    })));
+                body = body.child(pills);
+                let cur = self.model_selector().map(str::to_string);
+                // a fixed height: filtering mustn't resize the popover (it would flip above/below
+                // the chip under the pointer); keeps the footer inside its 460px too
+                let mut list = div().id("model-list").flex().flex_col().h(px(230.)).overflow_y_scroll();
+                let mut provider = "";
+                let mut n = 0;
+                for m in self.model_matches(&q) {
+                    if m.provider != provider {
+                        provider = &m.provider;
+                        list = list.child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_3).pt(px(10.)).px(px(10.)).pb(px(4.)).child(tracked(&provider.to_uppercase(), 11., 0.06)));
+                    }
+                    n += 1;
+                    let on = cur.as_deref() == Some(m.selector.as_str());
+                    let sel = m.selector.clone();
+                    let id = m.selector.split_once('/').map_or(m.selector.as_str(), |(_, id)| id);
+                    let id = match m.context {
+                        0 => id.to_string(),
+                        c if c >= 1_000_000 => format!("{id} · {}M", c / 1_000_000),
+                        c => format!("{id} · {}K", c / 1000),
+                    };
+                    list = list.child(
+                        row(SharedString::from(format!("m-{}", m.selector)), on, false)
                             .child(icon("spark", 16., t.accent))
-                            .child(txt((*m).into_any_element(), Some((*sub).into())))
+                            .child(txt(m.name.clone().into_any_element(), Some(id)))
                             .children(check(on))
-                            .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("model", (*m).into(), cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("model", sel.clone(), cx))),
                     );
                 }
+                let a = &self.accounts;
+                let filtered = f != Default::default() || !q.trim().is_empty();
+                let empty = if n > 0 {
+                    None
+                } else if let Some(e) = a.models_error.as_ref().or(a.error.as_ref()) {
+                    Some(e.clone())
+                } else if (a.models_loading && a.models.is_empty()) || !a.providers_known {
+                    Some("Loading your providers' models…".to_string())
+                } else if self.model_providers().is_empty() {
+                    Some("No models yet: connect a provider".to_string())
+                } else if filtered {
+                    Some("No model matches these filters".to_string())
+                } else {
+                    Some("No models".to_string())
+                };
+                body = body.child(list.when_some(empty, |d, s| d.child(div().px(px(10.)).py(px(10.)).text_size(px(12.5)).text_color(t.text_3).child(s))));
                 body = body.child(head("Effort")).child(div().flex().gap(px(2.)).p(px(3.)).mt(px(2.)).mx(px(6.)).mb(px(6.)).rounded(px(8.)).bg(t.surface).children(EFFORT.iter().map(|e| {
                     let on = self.ctx.effort == *e;
                     div()
@@ -471,6 +632,26 @@ impl TakoApp {
                         .child(*e)
                         .on_click(cx.listener(move |this, _, _, cx| this.ctx_set("effort", (*e).into(), cx)))
                 })));
+                body = body.child(
+                    div().flex().gap(px(4.)).border_t_1().border_color(t.border).mt(px(6.)).pt(px(6.)).child(
+                        div()
+                            .id("m-connect")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .text_size(px(12.5))
+                            .text_color(t.text_2)
+                            .hover(|s| s.bg(t.surface_hover).text_color(t.text))
+                            .child(icon("plus", 13., t.text_2))
+                            .child("Connect a provider…")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_provider_settings(cx))),
+                    ),
+                );
             }
         }
         let _ = leak;

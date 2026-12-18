@@ -126,7 +126,7 @@ impl TakoApp {
 }
 
 /// Inline markdown: `code`, **bold**, *italic*, [link](url).
-fn inline(s: &str, color: Hsla, t: Theme) -> StyledText {
+pub(crate) fn inline(s: &str, color: Hsla, t: Theme) -> StyledText {
     inline_s(s, color, t, false, FONT)
 }
 

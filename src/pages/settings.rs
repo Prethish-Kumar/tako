@@ -1,10 +1,7 @@
 //! Settings page (port of the mock's SETTINGS section).
 use crate::{
     app::{TakoApp, View},
-    overlays::{
-        theme_pop::{Grad, auto_orb_cols, is_light, orb, rgb_of, set_mode, set_pal},
-        usage::PROVS,
-    },
+    overlays::theme_pop::{Grad, auto_orb_cols, is_light, orb, rgb_of, set_mode, set_pal},
     pix::pix,
     theme::{ActiveTheme, PRESETS, Theme, ThemeState, alpha, hex},
     ui::*,
@@ -103,6 +100,7 @@ impl SettingsState {
             ("wtMerged", true),
             ("wtDirty", true),
             ("wtEnv", true),
+            ("wideChat", false),
         ]);
         let sels = HashMap::from([
             ("vmSize", "Medium".to_string()),
@@ -110,7 +108,6 @@ impl SettingsState {
             ("wtClosed", "After 3 days".into()),
             ("wtIdle", "After 30 days".into()),
             ("wtMax", "10 per project".into()),
-            ("model", "Opus 5.5".into()),
             ("access", "Full access".into()),
         ]);
         let mut labels: Vec<Lbl> = crate::data::LABELS.iter().map(|l| Lbl { id: l.id.into(), name: l.name.into(), c: l.color }).collect();
@@ -479,7 +476,7 @@ impl TakoApp {
             "appearance" => self.sec_appearance(&t, cx),
             "machines" => self.sec_machines(&t, cx),
             "worktrees" => self.sec_worktrees(&t, cx),
-            "models" => self.sec_models(&t, cx),
+            "models" => self.sec_models(&t, window, cx),
             "labels" => self.sec_labels(&t, window, cx),
             "shortcuts" => self.sec_shortcuts(&t),
             _ => self.sec_account(&t, cx),
@@ -639,6 +636,10 @@ impl TakoApp {
                 .child(auto_row)
                 .child(presets)
                 .child(row(t, false, "Appearance", if auto_on { Some("Auto chooses from the backdrop".into()) } else { None }, mode))
+                .into_any_element(),
+            h3(t, "Layout").into_any_element(),
+            card(t)
+                .child(row(t, true, "Wider chat", Some("Let the conversation and composer use more of the window".into()), self.tgl_pref(t, "wideChat", cx)))
                 .into_any_element(),
             h3(t, "Home scene").into_any_element(),
             card(t).child(row(t, true, "Backdrop", Some("The pixel scene behind the composer".into()), scenes)).into_any_element(),
@@ -943,135 +944,106 @@ impl TakoApp {
         ]
     }
 
-    fn sec_models(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn sec_models(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.accounts.providers_requested {
+            self.refresh_providers(window, cx);
+        }
         let effort = self.seg(t, "effort", self.pages.settings.effort, &[("Low", "Low"), ("Medium", "Medium"), ("High", "High"), ("Max", "Max")], |a, v, _, _| a.pages.settings.effort = v, cx);
+        let model = div().text_size(px(13.)).text_color(t.text_2).child(self.model_label());
         let mut out = vec![
             h2(t, "Models & usage").into_any_element(),
             h3(t, "Defaults for new sessions").into_any_element(),
             rows_card(
                 t,
                 vec![
-                    ("Model".into(), None, self.sel(t, "model", &["Opus 5.5", "Sonnet 5.5", "Haiku 5.5", "Codex"], cx)),
+                    ("Model".into(), Some("Pick any model of a connected provider from the composer's model chip".into()), model.into_any_element()),
                     ("Effort".into(), None, effort.into_any_element()),
                     ("Access".into(), None, self.sel(t, "access", &["Full access", "Ask before edits", "Read-only"], cx)),
                 ],
             )
             .into_any_element(),
-            h3(t, "Accounts & usage").into_any_element(),
+            h3(t, "Providers").into_any_element(),
+            note(t, "Sign in through omp: credentials stay in omp's own store (~/.omp), so an `omp login` in your terminal counts too.").into_any_element(),
         ];
-        let u = &self.overlays.usage;
-        for p in PROVS {
-            let m = p.color(t);
-            let list: Vec<_> = u.accts(p).into_iter().cloned().collect();
-            let mut c = card(t).py(px(4.)).mb(px(10.)).child(
+        let a = &self.accounts;
+        let name_of = |id: &str| a.providers.iter().find(|p| p.id == id).map_or(id.to_string(), |p| p.name.clone());
+
+        // the sign-in in progress
+        if let Some(l) = &a.login {
+            let mut c = card(t).mb(px(10.)).child(row(
+                t,
+                true,
+                format!("Connecting {}", name_of(&l.provider)),
+                Some(l.status.clone().into()),
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .pt(px(10.))
-                    .px(px(18.))
-                    .pb(px(8.))
-                    .text_size(px(13.5))
-                    .child(div().size(px(22.)).rounded(px(6.)).bg(m).flex().items_center().justify_center().child(icon(p.mark(), 13., white())))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(p.name()))
-                    .child(div().text_size(px(12.)).text_color(t.text_3).child(format!("{} connected", list.len())))
-                    .child(div().flex_1())
-                    .child(btn_sm(SharedString::from(format!("uadd-{}", p.name())), t).child(icon("plus", 14., t.text)).child("Add account").on_click(cx.listener(move |this, _, _, cx| {
-                        let u = &mut this.overlays.usage;
-                        let n = u.accts(p).len() + 1;
-                        u.add(p, format!("{} {n}", p.name()), p.plans()[0].to_string());
-                        cx.notify();
-                    }))),
-            );
-            for a in list {
-                let on = u.is_active(&a);
-                let wk = a.week();
-                let full = a.capped();
-                let (id1, id2) = (a.id.clone(), a.id.clone());
-                c = c.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .py(px(10.))
-                        .px(px(18.))
-                        .border_t_1()
-                        .border_color(t.border)
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("uuse-{}", a.id)))
-                                .size(px(14.))
-                                .flex_none()
-                                .rounded_full()
-                                .border(px(1.5))
-                                .border_color(if on { m } else { t.text_3 })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(on, |d| d.child(div().size(px(6.)).rounded_full().bg(m)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlays.usage.use_acct(&id1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(a.label.clone()))
-                                .child(div().text_size(px(12.5)).text_color(t.text_3).truncate().child(format!(
-                                    "{} · {}",
-                                    a.plan,
-                                    if full { "limit reached".to_string() } else if on { "in use".into() } else { format!("updated {}", a.synced) }
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .w(px(150.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(div().h(px(5.)).rounded(px(5.)).bg(t.surface_active).overflow_hidden().child(div().h_full().rounded(px(5.)).w(relative(wk.min(100) as f32 / 100.)).bg(if wk >= 100 { t.yellow } else { m })))
-                                .child(div().text_size(px(11.5)).text_color(t.text_3).text_right().child(format!("{wk}% this week"))),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("urm-{}", a.id)))
-                                .size(px(24.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(t.surface_hover))
-                                .child(icon("x", 13., t.text_3))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlays.usage.remove(&id2);
-                                    cx.notify();
-                                })),
-                        ),
-                );
+                    .gap(px(6.))
+                    .when_some(l.url.clone(), |d, url| d.child(btn_sm("login-reopen", t).child(icon("globe", 13., t.text)).child("Open again").on_click(move |_, _, cx| cx.open_url(&url))))
+                    .child(btn_sm("login-cancel", t).child("Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel_login(cx)))),
+            ));
+            if let Some((_, title, field)) = &l.input {
+                c = c.child(row(
+                    t,
+                    false,
+                    if title.is_empty() { "Paste the code from your browser".to_string() } else { title.clone() },
+                    None,
+                    div().flex().gap(px(6.)).child(self.text_input(t, field, 260., true, 7., 13.)).child(btn_sm("login-submit", t).child("Continue").on_click(cx.listener(|this, _, _, cx| this.submit_login_code(cx)))),
+                ));
             }
             out.push(c.into_any_element());
         }
-        let auto = u.auto;
-        out.push(
-            card(t)
-                .child(row(
-                    t,
-                    true,
-                    "Switch accounts automatically",
-                    Some("When one account hits a limit, new sessions move to the next one".into()),
-                    tgl(auto, 1., t).id("uauto").on_click(cx.listener(|this, _, _, cx| {
-                        let u = &mut this.overlays.usage;
-                        u.set_auto(!u.auto);
-                        cx.notify();
-                    })),
-                ))
-                .into_any_element(),
-        );
+        if let Some(e) = &a.error {
+            out.push(div().mx(px(2.)).mb(px(10.)).text_size(px(12.5)).text_color(t.red).child(e.clone()).into_any_element());
+        }
+
+        // connected first, then everything omp can sign in to
+        let q = a.query.read(cx).value().trim().to_lowercase();
+        let fits = |p: &&crate::agent::omp::Provider| q.is_empty() || p.name.to_lowercase().contains(&q) || p.id.contains(&q);
+        let (connected, rest): (Vec<_>, Vec<_>) = a.providers.iter().filter(fits).cloned().partition(|p| p.connected);
+        let busy = a.login.is_some();
+        let tools = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .py(px(10.))
+            .px(px(18.))
+            .child(icon("search", 14., t.text_3))
+            .child(div().flex_1().child(Input::new(&a.query).appearance(false).bordered(false).text_size(px(13.)).p_0()))
+            .child(btn_sm("prov-refresh", t).child("Refresh").on_click(cx.listener(|this, _, window, cx| {
+                this.refresh_providers(window, cx);
+                this.refresh_models(cx);
+            })))
+            .child(btn_sm("prov-term", t).child(icon("term", 13., t.text)).child("omp login").on_click(cx.listener(|this, _, window, cx| this.login_in_terminal(None, window, cx))));
+        let mut c = card(t).child(tools);
+        if a.providers.is_empty() {
+            let msg = if a.providers_known { "omp lists no providers" } else { "Asking omp for its providers…" };
+            c = c.child(row(t, false, msg, None, div()));
+        }
+        for p in connected {
+            let accts = a.accounts.get(&p.id).map(|v| v.iter().map(|x| x.label.as_str()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let leaving = a.leaving.contains(&p.id);
+            let id = p.id.clone();
+            let ctl = if leaving {
+                spinner(SharedString::from(format!("prov-out-{}", p.id)), 14., t.text_3).into_any_element()
+            } else {
+                btn_sm(SharedString::from(format!("prov-out-{}", p.id)), t)
+                    .child("Disconnect")
+                    .on_click(cx.listener(move |this, _, window, cx| this.disconnect_provider(id.clone(), window, cx)))
+                    .into_any_element()
+            };
+            let lead = div().size(px(8.)).flex_none().rounded_full().bg(t.green).into_any_element();
+            c = c.child(row_lead(t, false, Some(lead), p.name.clone(), Some(if accts.is_empty() { "Connected".into() } else { accts.into() }), ctl));
+        }
+        for p in rest {
+            let id = p.id.clone();
+            let ctl = btn_sm(SharedString::from(format!("prov-in-{}", p.id)), t)
+                .child("Connect")
+                .when(busy, |d| d.opacity(0.45))
+                .when(!busy, |d| d.on_click(cx.listener(move |this, _, window, cx| this.connect_provider(id.clone(), window, cx))));
+            let lead = div().size(px(8.)).flex_none().rounded_full().border_1().border_color(t.text_3).into_any_element();
+            c = c.child(row_lead(t, false, Some(lead), p.name.clone(), Some(p.id.clone().into()), ctl));
+        }
+        out.push(c.into_any_element());
         out
     }
 
@@ -1337,7 +1309,7 @@ pub fn act(app: &mut TakoApp, k: &str, v: &str, _window: &mut Window, cx: &mut C
             }
         }
         "stsel" => {
-            app.pages.settings.open_sel = ["vmSize", "vmRegion", "wtClosed", "wtIdle", "wtMax", "model", "access"].into_iter().find(|x| *x == v);
+            app.pages.settings.open_sel = ["vmSize", "vmRegion", "wtClosed", "wtIdle", "wtMax", "access"].into_iter().find(|x| *x == v);
         }
         _ => return false,
     }

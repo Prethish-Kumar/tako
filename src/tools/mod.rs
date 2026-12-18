@@ -30,6 +30,7 @@ use std::{
 };
 
 pub use picker::{PICKER_ITEMS, PickerItem};
+pub(crate) use markdown::inline as md_inline;
 
 thread_local! {
     static STATE: RefCell<ToolsState> = RefCell::new(ToolsState::default());

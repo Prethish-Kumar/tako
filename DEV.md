@@ -56,3 +56,59 @@ GPUI (`gpui-pre` 0.3.12) + gpui-component via `gpui-kit` 0.10.
 - In a `TAKO_ACT` script, `view:home|chats|…` switches pages and `shot:path.png` captures
   the current frame mid-script. In snapshot mode follow a switch with `draw` so the
   transition starts then, e.g. `view:chats;draw;wait:90;shot:/tmp/f.png`.
+
+## Agents, worktrees and git (real projects)
+Demo projects/chats (no path on disk) stay scripted. Projects added through **New project**
+(open a folder, clone, or start from scratch) are real repositories, and a prompt from Home on
+one of them:
+1. creates a git worktree at `~/.tako/worktrees/<project>/<name>` on a new branch
+   `<project>/<name>`. It holds what git tracks — `.gitignore`d folders are left out. To give
+   agents a warm build, list ignored folders (e.g. `target`, `node_modules`) in
+   `.worktreeinclude`; they're cloned with copy-on-write, never copied in full;
+2. starts a coding agent in it (the composer's **Agent** chip: omp via `omp acp`, or Claude Code
+   via its ACP adapter `claude-agent-acp`; the chat remembers which) and streams its events into
+   the feed;
+3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,
+   commit & push, commit & create PR (`gh pr create --fill`), and the PR button opens the PR.
+
+Code:
+- `src/agent/` — UI-free core with unit tests (`cargo test agent::`; needs `git` and `python3`).
+  - `harness.rs` — the interface: `Harness` (an installable agent) → `AgentSession`
+    (prompt / cancel / answer permission / poll events) → `Event`. Registry in `registry()`.
+  - `acp.rs` — Agent Client Protocol client. A new ACP agent is one `AcpHarness` entry whose
+    `launch(cfg)` gives its args, env, `session/new` `_meta` and the session mode to switch to
+    before the first prompt (e.g. Codex via `codex-acp` next); an agent with its own protocol
+    implements `Harness` + `AgentSession` and maps its frames to `Event`.
+  - Claude Code (`harness::CLAUDE`): install the adapter with
+    `npm install -g @agentclientprotocol/claude-agent-acp` and sign in with `claude`. It uses
+    Claude Code's own login, settings, skills and MCP servers. The model chip's Claude models
+    become `ANTHROPIC_MODEL` (`claude_model`: "anthropic/claude-opus-5-5" → "claude-opus-5-5";
+    any other model leaves Claude Code's default), effort goes in `_meta.claudeCode.options.effort`,
+    and Full access switches the session to `bypassPermissions`. `TAKO_CLAUDE_AGENT_ACP=/path`
+    overrides the lookup. Real check: `cargo test claude_code_edits_a_file -- --ignored --nocapture`.
+  - `feed.rs` — builds the chat transcript (`Vec<Block>`) from events.
+  - `workspace.rs` — open / clone / init repos, create / remove worktrees, copy-on-write caches.
+  - `git.rs` — status with line counts, stage, commit, push, `gh` PRs. All non-interactive.
+  - `omp.rs` — omp's model catalog (`omp models --json`, default from `omp config get modelRoles`),
+    usage limits per account (`omp usage --json`), provider sign-in through `omp --mode rpc`
+    (`get_login_providers`, `login`, `logout`) and `omp config get/set`.
+  - `env.rs` — finds `omp` / `git` / `gh` from a GUI app (adds ~/.bun/bin, /opt/homebrew/bin, …);
+    `TAKO_OMP=/path/to/omp` etc. override; `TAKO_AGENT_LOG=1` logs protocol traffic to stderr.
+- `src/agent_ui.rs` — the app side: starting real chats, pumping events into the feed,
+  permission cards, the real source-control panel, adding projects.
+- `src/accounts.rs` — the catalog behind the model chip, and connecting providers from
+  Settings → Models & usage. A sign-in opens the browser (`open_url`) and asks for a code or
+  API key in Settings when omp wants one; providers omp's RPC can't drive fall back to
+  `omp login <id>` in a terminal tab. Credentials live in omp's store, so a login in any
+  terminal shows up after **Refresh**. Scripted: `connect:<provider>`. The model menu lists only
+  models of providers you're signed in to, filtered by provider / thinking / images / 1M context.
+- `src/overlays/usage.rs` — the rail's usage rings and popover, from `omp usage`: per account its
+  windows and resets, the account in use (omp's `active` account). Picking another writes it to
+  omp's `auth.accountPolicies` at priority 1; the switch toggles `retry.usageAwareFallback`.
+
+Access chip → agent: **Full access** runs omp with `--approval-mode yolo` (Claude Code in
+`bypassPermissions` mode); **Ask before edits**
+shows each write / command as a card with the agent's options; **Read-only** refuses them.
+
+Model chip → agent: the exact omp selector (`--model amazon-bedrock/anthropic.claude-…`); nothing
+picked means omp's default (`modelRoles.default`). The model applies when a session starts.

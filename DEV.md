@@ -65,8 +65,9 @@ one of them:
    `<project>/<name>`. It holds what git tracks — `.gitignore`d folders are left out. To give
    agents a warm build, list ignored folders (e.g. `target`, `node_modules`) in
    `.worktreeinclude`; they're cloned with copy-on-write, never copied in full;
-2. starts a coding agent in it (`agent::harness::first_available()`, today omp via `omp acp`)
-   and streams its events into the feed;
+2. starts a coding agent in it (the composer's **Agent** chip: omp via `omp acp`, or Claude Code
+   via its ACP adapter `claude-agent-acp`; the chat remembers which) and streams its events into
+   the feed;
 3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,
    commit & push, commit & create PR (`gh pr create --fill`), and the PR button opens the PR.
 
@@ -74,9 +75,17 @@ Code:
 - `src/agent/` — UI-free core with unit tests (`cargo test agent::`; needs `git` and `python3`).
   - `harness.rs` — the interface: `Harness` (an installable agent) → `AgentSession`
     (prompt / cancel / answer permission / poll events) → `Event`. Registry in `registry()`.
-  - `acp.rs` — Agent Client Protocol client. A new ACP agent is one `AcpHarness` entry
-    (e.g. Claude Code via `claude-code-acp`, Codex via `codex-acp`); an agent with its own
-    protocol implements `Harness` + `AgentSession` and maps its frames to `Event`.
+  - `acp.rs` — Agent Client Protocol client. A new ACP agent is one `AcpHarness` entry whose
+    `launch(cfg)` gives its args, env, `session/new` `_meta` and the session mode to switch to
+    before the first prompt (e.g. Codex via `codex-acp` next); an agent with its own protocol
+    implements `Harness` + `AgentSession` and maps its frames to `Event`.
+  - Claude Code (`harness::CLAUDE`): install the adapter with
+    `npm install -g @agentclientprotocol/claude-agent-acp` and sign in with `claude`. It uses
+    Claude Code's own login, settings, skills and MCP servers. The model chip's Claude models
+    become `ANTHROPIC_MODEL` (`claude_model`: "anthropic/claude-opus-5-5" → "claude-opus-5-5";
+    any other model leaves Claude Code's default), effort goes in `_meta.claudeCode.options.effort`,
+    and Full access switches the session to `bypassPermissions`. `TAKO_CLAUDE_AGENT_ACP=/path`
+    overrides the lookup. Real check: `cargo test claude_code_edits_a_file -- --ignored --nocapture`.
   - `feed.rs` — builds the chat transcript (`Vec<Block>`) from events.
   - `workspace.rs` — open / clone / init repos, create / remove worktrees, copy-on-write caches.
   - `git.rs` — status with line counts, stage, commit, push, `gh` PRs. All non-interactive.
@@ -97,7 +106,8 @@ Code:
   windows and resets, the account in use (omp's `active` account). Picking another writes it to
   omp's `auth.accountPolicies` at priority 1; the switch toggles `retry.usageAwareFallback`.
 
-Access chip → agent: **Full access** runs omp with `--approval-mode yolo`; **Ask before edits**
+Access chip → agent: **Full access** runs omp with `--approval-mode yolo` (Claude Code in
+`bypassPermissions` mode); **Ask before edits**
 shows each write / command as a card with the agent's options; **Read-only** refuses them.
 
 Model chip → agent: the exact omp selector (`--model amazon-bedrock/anthropic.claude-…`); nothing

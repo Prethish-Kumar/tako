@@ -88,6 +88,16 @@ impl TakoApp {
         self.threads.iter().find(|t| t.id == id).and_then(|t| t.path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
+    /// The agent a chat runs: the one it started with (even if it's no longer installed),
+    /// else the composer's pick, else whichever is installed.
+    pub fn chat_harness(&self, id: usize) -> Option<&'static dyn harness::Harness> {
+        let chosen = self.threads.iter().find(|t| t.id == id).map(|t| t.agent.as_str()).filter(|a| !a.is_empty());
+        match chosen {
+            Some(a) => harness::find(a),
+            None => harness::pick(self.ctx.agent),
+        }
+    }
+
     fn session_config(&self, cwd: PathBuf) -> SessionConfig {
         // empty: omp's own default
         let model = Some(self.ctx.model.clone()).filter(|m| !m.is_empty());
@@ -124,6 +134,7 @@ impl TakoApp {
                 ago_min: 0,
                 // "" = real, worktree on its way
                 path: Some(String::new()),
+                agent: harness::pick(self.ctx.agent).map(|h| h.id().to_string()).unwrap_or_default(),
             },
         );
         let blocks = vec![Block::User { text: text.clone(), steer: false }, Block::Thinking];
@@ -194,7 +205,7 @@ impl TakoApp {
     fn on_setup(&mut self, id: usize, msg: SetupMsg, cx: &mut Context<Self>) -> bool {
         match msg {
             SetupMsg::Step(step) => {
-                let agent = harness::first_available().map(|h| h.name()).unwrap_or("agent");
+                let agent = self.chat_harness(id).map(|h| h.name()).unwrap_or("agent");
                 if let Some(s) = self.chat.setup.get_mut(&id) {
                     s.label = Some(match step {
                         workspace::Step::CreatingWorktree => "Creating worktree".into(),
@@ -234,12 +245,18 @@ impl TakoApp {
         let Some(cwd) = self.wt_path(id) else { return };
         let cfg = self.session_config(cwd);
         let tab = self.chat.on_screen().1;
+        let picked = self.chat_harness(id);
         let Some(l) = self.chat.live.get_mut(&id) else { return };
-        match harness::first_available() {
+        match picked {
+            Some(h) if harness::installed(h).is_none() => {
+                l.pending.clear();
+                l.thinking(false);
+                l.note(&format!("{} isn't installed. {}", h.name(), h.install_hint()));
+            }
             None => {
                 l.pending.clear();
                 l.thinking(false);
-                let hint = harness::registry().first().map(|h| h.install_hint()).unwrap_or("");
+                let hint = harness::registry().iter().map(|h| h.install_hint()).collect::<Vec<_>>().join(" Or: ");
                 l.note(&format!("No coding agent found. {hint}"));
             }
             Some(h) => match h.start(&cfg) {

@@ -24,14 +24,30 @@ use std::{
     thread,
 };
 
-/// An agent started as `<program> <args…> <extra_args(cfg)…>` that speaks ACP on stdio.
+/// How one session of an agent starts, worked out from its `SessionConfig`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Launch {
+    /// Appended to the harness's fixed `args`.
+    pub args: Vec<String>,
+    /// Extra environment for the agent process.
+    pub env: Vec<(String, String)>,
+    /// `_meta` of `session/new`, for agent-specific session options.
+    pub meta: Option<Value>,
+    /// An ACP session mode to switch to (`session/set_mode`) before the first prompt, if the
+    /// agent offers it.
+    pub mode: Option<String>,
+}
+
+/// An agent started as `<program> <args…> <launch(cfg).args…>` that speaks ACP on stdio.
 pub struct AcpHarness {
     pub id: &'static str,
     pub name: &'static str,
     pub program: &'static str,
     pub args: &'static [&'static str],
-    pub extra_args: fn(&SessionConfig) -> Vec<String>,
+    pub launch: fn(&SessionConfig) -> Launch,
     pub install_hint: &'static str,
+    /// What to tell the user when the agent says they aren't signed in.
+    pub sign_in_hint: &'static str,
 }
 
 impl Harness for AcpHarness {
@@ -49,16 +65,18 @@ impl Harness for AcpHarness {
     }
     fn start(&self, cfg: &SessionConfig) -> Result<Box<dyn AgentSession>, String> {
         let exe = self.program().ok_or_else(|| format!("{} isn't installed. {}", self.name, self.install_hint))?;
-        let mut args: Vec<String> = self.args.iter().map(|s| s.to_string()).collect();
-        args.extend((self.extra_args)(cfg));
-        Ok(Box::new(AcpSession::spawn(self.name, &exe, &args, cfg)?))
+        let mut launch = (self.launch)(cfg);
+        launch.args.splice(0..0, self.args.iter().map(|s| s.to_string()));
+        Ok(Box::new(AcpSession::launch(self.name, &exe, launch, self.sign_in_hint, cfg)?))
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Pending {
     Initialize,
     NewSession,
+    /// `session/set_mode` for the session that `session/new` returned.
+    SetMode(String),
     Prompt,
 }
 
@@ -86,6 +104,9 @@ struct Shared {
     name: String,
     cwd: PathBuf,
     access: Access,
+    meta: Option<Value>,
+    mode: Option<String>,
+    sign_in_hint: String,
     stdin: Mutex<Option<ChildStdin>>,
     next_id: AtomicU64,
     state: Mutex<State>,
@@ -101,13 +122,20 @@ pub struct AcpSession {
 
 impl AcpSession {
     pub fn spawn(name: &str, exe: &Path, args: &[String], cfg: &SessionConfig) -> Result<AcpSession, String> {
+        let hint = format!("Run `{}` in a terminal and sign in.", exe.file_name().map(|f| f.to_string_lossy()).unwrap_or_default());
+        AcpSession::launch(name, exe, Launch { args: args.to_vec(), ..Default::default() }, &hint, cfg)
+    }
+
+    pub fn launch(name: &str, exe: &Path, launch: Launch, sign_in_hint: &str, cfg: &SessionConfig) -> Result<AcpSession, String> {
+        let Launch { args, env: vars, meta, mode } = launch;
         if env::log_enabled() {
             eprintln!("[agent] start {} {} (in {})", exe.display(), args.join(" "), cfg.cwd.display());
         }
         let mut child = Command::new(exe)
-            .args(args)
+            .args(&args)
             .current_dir(&cfg.cwd)
             .env("PATH", env::search_path())
+            .envs(vars)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -118,6 +146,9 @@ impl AcpSession {
             name: name.to_string(),
             cwd: cfg.cwd.clone(),
             access: cfg.access,
+            meta,
+            mode,
+            sign_in_hint: sign_in_hint.to_string(),
             stdin: Mutex::new(child.stdin.take()),
             next_id: AtomicU64::new(1),
             state: Mutex::new(State::default()),
@@ -329,14 +360,18 @@ fn on_response(sh: &Shared, id: &Value, result: Option<&Value>, error: Option<&V
                 return;
             }
             let cwd = sh.cwd.display().to_string();
-            sh.request("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Pending::NewSession);
+            let mut params = json!({ "cwd": cwd, "mcpServers": [] });
+            if let Some(meta) = &sh.meta {
+                params["_meta"] = meta.clone();
+            }
+            sh.request("session/new", params, Pending::NewSession);
         }
         Pending::NewSession => {
             if let Some(e) = error {
                 let text = error_text(e);
                 let low = text.to_lowercase();
                 sh.emit(Event::Error(if low.contains("auth") || low.contains("login") || low.contains("credential") {
-                    format!("{} needs you to sign in: run `{}` in a terminal and use /login. ({text})", sh.name, sh.name)
+                    format!("{} needs you to sign in. {} ({text})", sh.name, sh.sign_in_hint)
                 } else {
                     format!("{} couldn't open a session: {text}", sh.name)
                 }));
@@ -347,9 +382,24 @@ fn on_response(sh: &Shared, id: &Value, result: Option<&Value>, error: Option<&V
                 sh.emit(Event::Error(format!("{} didn't return a session id", sh.name)));
                 return;
             };
-            sh.state.lock().unwrap().session_id = Some(sid);
-            sh.emit(Event::Ready { agent: sh.name.clone() });
-            sh.pump();
+            // Switch to the wanted mode first if the agent offers it and isn't in it already;
+            // prompts wait until that's answered.
+            let modes = result.and_then(|r| r.get("modes"));
+            let offered = |m: &str| {
+                modes.and_then(|m| m.get("availableModes")).and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| x.get("id").and_then(Value::as_str) == Some(m)))
+            };
+            let current = modes.and_then(|m| m.get("currentModeId")).and_then(Value::as_str);
+            match sh.mode.as_deref().filter(|m| offered(m) && current != Some(*m)) {
+                Some(mode) => sh.request("session/set_mode", json!({ "sessionId": sid, "modeId": mode }), Pending::SetMode(sid)),
+                None => session_ready(sh, sid),
+            }
+        }
+        Pending::SetMode(sid) => {
+            // Not fatal: permission requests are still answered according to `access`.
+            if let (Some(e), true) = (error, env::log_enabled()) {
+                eprintln!("[agent] {} refused session mode {:?}: {}", sh.name, sh.mode, error_text(e));
+            }
+            session_ready(sh, sid);
         }
         Pending::Prompt => {
             let reason = if let Some(e) = error {
@@ -367,6 +417,13 @@ fn on_response(sh: &Shared, id: &Value, result: Option<&Value>, error: Option<&V
             sh.pump();
         }
     }
+}
+
+/// The session can take prompts: send whatever was queued.
+fn session_ready(sh: &Shared, sid: String) {
+    sh.state.lock().unwrap().session_id = Some(sid);
+    sh.emit(Event::Ready { agent: sh.name.clone() });
+    sh.pump();
 }
 
 fn on_request(sh: &Shared, method: &str, id: &Value, params: &Value) {
@@ -476,17 +533,18 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
             if subagent_call(sh, &id, u) {
                 return;
             }
+            let name = u.get("name").and_then(Value::as_str).map(tool_name);
             // the todo tool's list arrives as `plan` updates, shown as the plan card
             {
                 let mut st = sh.state.lock().unwrap();
-                if u.get("name").and_then(Value::as_str) == Some("todo") {
+                if matches!(name, Some("todo" | "todowrite")) {
                     st.hidden_calls.insert(id.clone());
                 }
                 if st.hidden_calls.contains(&id) {
                     return;
                 }
             }
-            let title = u.get("title").and_then(Value::as_str).map(|t| tool_label(u.get("name").and_then(Value::as_str), t, u.get("rawInput")));
+            let title = u.get("title").and_then(Value::as_str).map(|t| tool_label(name, t, u.get("rawInput")));
             let status = u.get("status").and_then(Value::as_str).map(tool_status);
             let output = u.get("content").and_then(Value::as_array).map(|c| content_text(c, &sh.cwd)).filter(|s| !s.is_empty());
             let new = sh.state.lock().unwrap().tools.insert(id.clone());
@@ -495,7 +553,7 @@ fn on_notification(sh: &Shared, method: &str, params: &Value) {
                     id: id.clone(),
                     title: title.clone().unwrap_or_else(|| "Tool".into()),
                     // the tool's own name when we know it ("read", "bash"…), else ACP's kind
-                    kind: u.get("name").or(u.get("kind")).and_then(Value::as_str).unwrap_or("other").to_string(),
+                    kind: name.or(u.get("kind").and_then(Value::as_str)).unwrap_or("other").to_string(),
                 });
             }
             let status = status.filter(|s| *s != ToolStatus::Pending);
@@ -600,6 +658,29 @@ fn subagent_from_job(j: &Value) -> Subagent {
     }
 }
 
+/// A tool's name the way omp spells it, so the labels and icons below work for other agents too:
+/// Claude Code's "Bash", "Read", "WebFetch", "MultiEdit" → "bash", "read", "web_fetch", "edit".
+fn tool_name(name: &str) -> &'static str {
+    match name.to_ascii_lowercase().as_str() {
+        "webfetch" => "web_fetch",
+        "websearch" => "web_search",
+        "multiedit" | "notebookedit" => "edit",
+        // the rest by name; interned, as there are only a handful of tools
+        other => {
+            static SET: std::sync::OnceLock<Mutex<HashSet<&'static str>>> = std::sync::OnceLock::new();
+            let mut set = SET.get_or_init(Default::default).lock().unwrap();
+            match set.get(other) {
+                Some(v) => v,
+                None => {
+                    let v: &'static str = Box::leak(other.to_string().into_boxed_str());
+                    set.insert(v);
+                    v
+                }
+            }
+        }
+    }
+}
+
 /// A readable one-line label for a tool call, from its name and input when the agent's own
 /// title is terse ("edit"), noisy ("read: x") or multi-line (a whole script).
 fn tool_label(name: Option<&str>, title: &str, input: Option<&Value>) -> String {
@@ -607,9 +688,9 @@ fn tool_label(name: Option<&str>, title: &str, input: Option<&Value>) -> String 
     let file = |p: &str| p.trim_start_matches("local://").to_string();
     let first_line = title.lines().next().unwrap_or("").trim();
     let label = match name {
-        Some("read") => arg("path").map(|p| format!("Read {}", file(p))),
-        Some("write") => arg("path").map(|p| format!("Write {}", file(p))),
-        Some("edit") => arg("path").or_else(|| arg("input").and_then(|s| s.strip_prefix('[')).and_then(|s| s.split(['#', ']']).next())).map(|p| format!("Edit {}", file(p))),
+        Some("read") => arg("path").or(arg("file_path")).map(|p| format!("Read {}", file(p))),
+        Some("write") => arg("path").or(arg("file_path")).map(|p| format!("Write {}", file(p))),
+        Some("edit") => arg("path").or(arg("file_path")).or_else(|| arg("input").and_then(|s| s.strip_prefix('[')).and_then(|s| s.split(['#', ']']).next())).map(|p| format!("Edit {}", file(p))),
         Some("grep") => arg("pattern").map(|p| match arg("path") {
             Some(path) => format!("Grep `{p}` in {path}"),
             None => format!("Grep `{p}`"),
@@ -633,6 +714,11 @@ fn tool_label(name: Option<&str>, title: &str, input: Option<&Value>) -> String 
         _ => None,
     };
     label.unwrap_or_else(|| first_line.chars().take(200).collect())
+}
+
+#[cfg(test)]
+pub fn tool_name_for_test(name: &str) -> &'static str {
+    tool_name(name)
 }
 
 #[cfg(test)]

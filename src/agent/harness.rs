@@ -9,8 +9,17 @@
 //! Adding an agent that speaks ACP is one `AcpHarness` entry in `registry()`. An agent with its
 //! own protocol implements `Harness` + `AgentSession` itself and maps its frames onto `Event`.
 
-use super::{acp::AcpHarness, env};
-use std::path::PathBuf;
+use super::{
+    acp::{AcpHarness, Launch},
+    env,
+};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// How much the agent may do without asking (the composer's access chip).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +48,8 @@ impl Access {
 pub struct SessionConfig {
     /// Absolute path the agent works in (the chat's worktree).
     pub cwd: PathBuf,
-    /// The model as omp names it ("anthropic/claude-opus-5-5"); None keeps omp's default.
+    /// The model as omp names it ("anthropic/claude-opus-5-5"); None keeps the agent's default.
+    /// Agents that name models differently translate it (see `claude_model`).
     pub model: Option<String>,
     /// The composer's effort ("Low" … "Max").
     pub effort: Option<String>,
@@ -174,7 +184,7 @@ pub trait AgentSession: Send {
 }
 
 pub trait Harness: Sync {
-    /// Stable id, used in settings and persistence ("omp").
+    /// Stable id, used in settings and persistence ("omp", "claude").
     fn id(&self) -> &'static str;
     /// Name shown in the UI.
     fn name(&self) -> &'static str;
@@ -191,26 +201,91 @@ pub static OMP: AcpHarness = AcpHarness {
     name: "omp",
     program: "omp",
     args: &["acp"],
-    extra_args: omp_args,
+    launch: |cfg| Launch { args: omp_args(cfg), ..Default::default() },
     install_hint: "Install omp from omp.sh, then run `omp` in a terminal and sign in with /login.",
+    sign_in_hint: "Run `omp` in a terminal and use /login.",
 };
 
-// Next up, each one entry once their adapters are installed:
-// pub static CLAUDE: AcpHarness = AcpHarness { id: "claude", name: "Claude Code", program: "claude-code-acp", args: &[], … };
-// pub static CODEX: AcpHarness = AcpHarness { id: "codex", name: "Codex", program: "codex-acp", args: &[], … };
+/// Claude Code, through its ACP adapter (`claude-agent-acp`, which runs the Claude Agent SDK
+/// and so uses Claude Code's own sign-in, settings, skills and MCP servers).
+pub static CLAUDE: AcpHarness = AcpHarness {
+    id: "claude",
+    name: "Claude Code",
+    program: "claude-agent-acp",
+    args: &[],
+    launch: claude_launch,
+    install_hint: "Install the Claude Code ACP adapter with `npm install -g @agentclientprotocol/claude-agent-acp`, and sign in by running `claude` in a terminal.",
+    sign_in_hint: "Run `claude` in a terminal and use /login.",
+};
+
+// Next up: pub static CODEX: AcpHarness = AcpHarness { id: "codex", name: "Codex", program: "codex-acp", … };
 
 /// Every agent tako knows about, in order of preference.
 pub fn registry() -> Vec<&'static dyn Harness> {
-    vec![&OMP]
+    vec![&OMP, &CLAUDE]
 }
 
 pub fn find(id: &str) -> Option<&'static dyn Harness> {
     registry().into_iter().find(|h| h.id() == id)
 }
 
+/// Where a harness's executable is, re-checked every few seconds: the UI asks on every frame,
+/// and a search of the PATH each time would be wasteful (but an install should still show up).
+pub fn installed(h: &dyn Harness) -> Option<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, (Instant, Option<PathBuf>)>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap();
+    match cache.get(h.id()) {
+        Some((at, p)) if at.elapsed() < Duration::from_secs(3) => p.clone(),
+        _ => {
+            let p = h.program();
+            cache.insert(h.id(), (Instant::now(), p.clone()));
+            p
+        }
+    }
+}
+
 /// The first installed harness.
 pub fn first_available() -> Option<&'static dyn Harness> {
-    registry().into_iter().find(|h| h.program().is_some())
+    registry().into_iter().find(|h| installed(*h).is_some())
+}
+
+/// The harness with this id if it's installed, else the first installed one.
+pub fn pick(id: &str) -> Option<&'static dyn Harness> {
+    find(id).filter(|h| installed(*h).is_some()).or_else(first_available)
+}
+
+/// Claude Code's session: model through `ANTHROPIC_MODEL`, effort as a session option, and
+/// Full access as its bypass-permissions mode (Ask / Read-only stay in its default mode, which
+/// asks for every edit and command; `acp` then shows or refuses those requests).
+fn claude_launch(cfg: &SessionConfig) -> Launch {
+    let mut l = Launch {
+        mode: Some(if cfg.access == Access::Full { "bypassPermissions" } else { "default" }.into()),
+        ..Default::default()
+    };
+    if let Some(m) = cfg.model.as_deref().and_then(claude_model) {
+        l.env.push(("ANTHROPIC_MODEL".into(), m));
+    }
+    if let Some(e) = cfg.effort.as_deref().and_then(omp_thinking) {
+        l.meta = Some(json!({ "claudeCode": { "options": { "effort": e } } }));
+    }
+    l
+}
+
+/// The Claude model id in an omp selector, for Claude Code: "anthropic/claude-opus-5-5" and
+/// "amazon-bedrock/us.anthropic.claude-opus-5-5-v1:0" are both "claude-opus-5-5". Models that
+/// aren't Claude give None (Claude Code then uses its own default).
+pub fn claude_model(selector: &str) -> Option<String> {
+    let id = selector.rsplit('/').next()?.split(':').next()?;
+    let id = id.rsplit('.').find(|part| part.starts_with("claude-")).unwrap_or(id);
+    if !id.starts_with("claude-") {
+        return None;
+    }
+    // Bedrock's version suffix ("-v1")
+    let id = match id.rsplit_once("-v") {
+        Some((head, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => id,
+    };
+    Some(id.to_string())
 }
 
 /// omp's flags for a session: approvals from the access level, plus model and thinking.

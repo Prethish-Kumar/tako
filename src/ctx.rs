@@ -1,8 +1,14 @@
-//! Composer context: access · machine · project · branch · model chips, each
+//! Composer context: agent · access · machine · project · branch · model chips, each
 //! opening a popover menu (port of the mock's COMPOSER CONTEXT), plus the
 //! app-wide toast.
 
-use crate::{app::{TakoApp, View}, pix::pix, theme::ActiveTheme, ui::*};
+use crate::{
+    agent::harness::{self, Harness},
+    app::{TakoApp, View},
+    pix::pix,
+    theme::ActiveTheme,
+    ui::*,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     component::input::{Input, InputEvent, InputState},
@@ -64,6 +70,8 @@ pub fn env(id: &str) -> &'static Env {
 }
 
 pub struct CtxState {
+    /// The coding agent new chats start (`agent::harness` id); "" = the first one installed.
+    pub agent: &'static str,
     pub access: &'static str,
     pub env: &'static str,
     pub project: String,
@@ -81,6 +89,7 @@ pub struct CtxState {
 impl CtxState {
     pub fn new() -> Self {
         CtxState {
+            agent: "",
             access: "full",
             env: "local",
             project: String::new(),
@@ -120,6 +129,10 @@ impl TakoApp {
 
     pub fn ctx_project(&self) -> String {
         if self.view == View::Home { self.ctx.project.clone() } else { self.thread().repo.clone() }
+    }
+    /// The agent shown on the agent chip: on Home the one new chats get, in a chat its own.
+    pub fn ctx_agent(&self) -> Option<&'static dyn Harness> {
+        if self.view == View::Home || self.thread().path.is_none() { harness::pick(self.ctx.agent) } else { self.chat_harness(self.active) }
     }
     pub fn ctx_branch(&self) -> String {
         if self.view == View::Home { self.ctx.branch.clone() } else { self.thread().branch.clone() }
@@ -178,6 +191,15 @@ impl TakoApp {
 
     pub fn ctx_set(&mut self, k: &str, v: String, cx: &mut Context<Self>) {
         match k {
+            "agent" => {
+                let Some(h) = harness::find(&v).filter(|h| harness::installed(*h).is_some()) else { return };
+                self.ctx.agent = h.id();
+                // a chat keeps the agent it started with; the pick is for the next one
+                let current = if self.view == View::Home { None } else { self.ctx_agent() };
+                if current.is_some_and(|c| c.id() != h.id()) {
+                    self.toast(format!("New chats will use {}", h.name()), cx);
+                }
+            }
             "access" => self.ctx.access = ACCESS.iter().find(|a| a.id == v).map(|a| a.id).unwrap_or("full"),
             "model" => self.ctx.model = v,
             "effort" => {
@@ -271,6 +293,7 @@ impl TakoApp {
         };
         let sep = || div().flex().flex_none().items_center().child(icon("chev-r", 12., t.text_3));
         let a = ACCESS.iter().find(|a| a.id == self.ctx.access).unwrap();
+        let agent = self.ctx_agent().map_or("No agent", |h| h.name());
         let e = env(self.ctx.env);
         let pid = self.ctx_project();
         let p = self.projects.iter().find(|p| p.id == pid).cloned();
@@ -294,6 +317,7 @@ impl TakoApp {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
+                    .child(chip("agent").child(icon("bot", 14., t.text_2)).child(agent))
                     .child(chip("access").child(icon(a.icon, 14., t.text_2)).child(a.name))
                     .child(
                         chip("env")
@@ -390,6 +414,29 @@ impl TakoApp {
 
         let mut body = div().flex().flex_col();
         match k {
+            "agent" => {
+                body = body.child(head("Agent"));
+                let cur = self.ctx_agent().map(|h| h.id());
+                for h in harness::registry() {
+                    let on = cur == Some(h.id());
+                    let installed = harness::installed(h);
+                    let sub = match &installed {
+                        Some(p) => crate::agent::env::tildify(p),
+                        None => format!("Not installed · {}", h.install_hint()),
+                    };
+                    let id = h.id();
+                    body = body.child(
+                        row(SharedString::from(format!("ag-{id}")), on, installed.is_none())
+                            .child(icon("bot", 16., t.text_2))
+                            .child(txt(h.name().into_any_element(), Some(sub)))
+                            .children(check(on))
+                            .when(installed.is_some(), |d| d.on_click(cx.listener(move |this, _, _, cx| this.ctx_set("agent", id.into(), cx)))),
+                    );
+                }
+                if self.view != View::Home && self.thread().path.is_some() {
+                    body = body.child(div().text_size(px(11.5)).text_color(t.text_3).px(px(10.)).pt(px(4.)).pb(px(6.)).child("This chat keeps its agent; a pick here applies to new chats."));
+                }
+            }
             "access" => {
                 body = body.child(head("Permissions"));
                 for a in ACCESS {

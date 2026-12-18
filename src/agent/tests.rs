@@ -39,6 +39,8 @@ def update(sid, u):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
 waiting = {}
 pending_prompt = [None]
+mode = [None]
+env_model = os.environ.get("ANTHROPIC_MODEL", "")
 for line in sys.stdin:
     m = json.loads(line)
     meth, mid = m.get("method"), m.get("id")
@@ -57,7 +59,11 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})
     elif meth == "session/new":
         assert os.path.isabs(m["params"]["cwd"])
-        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s1"}})
+        meta = m["params"].get("_meta")
+        res = {"sessionId": "s1"}
+        if meta is not None:                      # a launch with options: offer modes
+            res["modes"] = {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Manual"}, {"id": "bypassPermissions", "name": "Bypass"}]}
+        send({"jsonrpc": "2.0", "id": mid, "result": res})
         update("s1", {"sessionUpdate": "available_commands_update", "availableCommands": [
             {"name": "compact", "description": "Compact the conversation", "input": {"hint": "[focus]"}},
             {"name": "skill:debug", "description": "Fix bugs", "input": {"hint": "arguments"}},
@@ -84,6 +90,9 @@ for line in sys.stdin:
                          "rawOutput": {"details": {"op": "wait", "jobs": [{"id": "Beta", "type": "task", "status": "running", "durationMs": 6400, "requests": 1, "cost": 0.001}]}}})
             update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "task1", "status": "completed", "rawOutput": prog("completed", "failed", [t2], ["- second line"])})
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}); continue
+        if "mode?" in text:                       # report what the launch set up
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"mode={mode[0]} model={env_model}"}})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}); continue
         update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hmm"}})
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hello "}})
         update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "world"}})
@@ -103,6 +112,10 @@ for line in sys.stdin:
                             {"optionId": "deny", "name": "Reject", "kind": "reject_once"}]}})
             continue
         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+    elif meth == "session/set_mode":
+        assert m["params"]["sessionId"] == "s1"
+        mode[0] = m["params"]["modeId"]
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif meth == "session/cancel":
         if pending_prompt[0] is not None:
             send({"jsonrpc": "2.0", "id": pending_prompt[0], "result": {"stopReason": "cancelled"}}); pending_prompt[0] = None
@@ -237,11 +250,70 @@ fn harness_args_and_registry() {
     assert_eq!(reg[0].id(), "omp");
     assert!(super::harness::find("omp").is_some());
     let cfg = SessionConfig { cwd: "/tmp".into(), model: Some("amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0".into()), effort: Some("High".into()), access: Access::Ask };
-    let a = (super::harness::OMP.extra_args)(&cfg);
+    let a = (super::harness::OMP.launch)(&cfg).args;
     assert_eq!(a, ["--approval-mode", "always-ask", "--model", "amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0", "--thinking", "high"]);
     // no model: omp's own default
     let cfg = SessionConfig { model: None, effort: None, access: Access::Full, ..cfg };
-    assert_eq!((super::harness::OMP.extra_args)(&cfg), ["--approval-mode", "yolo"]);
+    assert_eq!((super::harness::OMP.launch)(&cfg).args, ["--approval-mode", "yolo"]);
+}
+
+#[test]
+fn claude_code_tool_names_get_readable_labels() {
+    use serde_json::json;
+    let label = |name: &str, title: &str, input: serde_json::Value| super::acp::tool_label_for_test(Some(super::acp::tool_name_for_test(name)), title, &input);
+    assert_eq!(label("Read", "Read File", json!({ "file_path": "src/main.rs" })), "Read src/main.rs");
+    assert_eq!(label("Edit", "Edit", json!({ "file_path": "a.txt" })), "Edit a.txt");
+    assert_eq!(label("Bash", "Terminal", json!({ "command": "cargo test\nmore" })), "$ cargo test");
+    assert_eq!(label("WebFetch", "Fetch", json!({ "url": "https://x.dev" })), "Fetch https://x.dev");
+    assert_eq!(super::feed::tool_icon(super::acp::tool_name_for_test("Grep")), "search");
+}
+
+#[test]
+fn claude_code_harness_launch() {
+    use super::harness::{CLAUDE, claude_model};
+    assert!(super::harness::find("claude").is_some_and(|h| h.name() == "Claude Code"));
+    assert_eq!(claude_model("anthropic/claude-opus-5-5").as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(claude_model("amazon-bedrock/us.anthropic.claude-sonnet-5-5-v1:0").as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(claude_model("amazon-bedrock/anthropic.claude-3-5-haiku-20241022-v1:0").as_deref(), Some("claude-3-5-haiku-20241022"));
+    assert_eq!(claude_model("openai/gpt-5"), None);
+
+    let cfg = SessionConfig { cwd: "/tmp".into(), model: Some("anthropic/claude-opus-5-5".into()), effort: Some("Max".into()), access: Access::Full };
+    let l = (CLAUDE.launch)(&cfg);
+    assert!(l.args.is_empty());
+    assert_eq!(l.env, [("ANTHROPIC_MODEL".to_string(), "claude-opus-5-5".to_string())]);
+    assert_eq!(l.meta, Some(serde_json::json!({ "claudeCode": { "options": { "effort": "max" } } })));
+    assert_eq!(l.mode.as_deref(), Some("bypassPermissions"));
+    // Ask / Read-only: Claude Code asks, and tako shows or refuses; a non-Claude model is left out
+    let cfg = SessionConfig { model: Some("openai/gpt-5".into()), effort: None, access: Access::Ask, ..cfg };
+    let l = (CLAUDE.launch)(&cfg);
+    assert!(l.env.is_empty() && l.meta.is_none());
+    assert_eq!(l.mode.as_deref(), Some("default"));
+}
+
+#[test]
+fn acp_launch_sets_env_meta_and_mode_before_prompting() {
+    let dir = tmp("launch");
+    let script = dir.join("fake_agent.py");
+    fs::write(&script, FAKE_AGENT).unwrap();
+    let python = super::env::which("python3").expect("python3");
+    let cfg = SessionConfig { cwd: dir.clone(), model: Some("anthropic/claude-opus-5-5".into()), effort: Some("High".into()), access: Access::Full };
+    let mut launch = (super::harness::CLAUDE.launch)(&cfg);
+    launch.args = vec![script.display().to_string()];
+    let mut s: Box<dyn AgentSession> = Box::new(super::acp::AcpSession::launch("fake", &python, launch, "sign in", &cfg).unwrap());
+    s.prompt("mode?"); // queued until the mode is set
+    let ev = collect(&mut s, turn_end);
+    let text: String = ev.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
+    assert_eq!(text, "mode=bypassPermissions model=claude-opus-5-5");
+
+    // a mode the agent doesn't offer isn't requested
+    let cfg = SessionConfig { access: Access::Ask, ..cfg };
+    let mut launch = (super::harness::CLAUDE.launch)(&cfg);
+    launch.args = vec![script.display().to_string()];
+    launch.mode = Some("plan".into());
+    let mut s: Box<dyn AgentSession> = Box::new(super::acp::AcpSession::launch("fake", &python, launch, "sign in", &cfg).unwrap());
+    s.prompt("mode?");
+    let ev = collect(&mut s, turn_end);
+    assert!(ev.iter().any(|e| matches!(e, Event::Text(t) if t.starts_with("mode=None"))), "{ev:?}");
 }
 
 #[test]
@@ -469,6 +541,67 @@ fn omp_edits_a_file_in_a_worktree() {
     drop(s);
     workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).ok();
     println!("OMP END TO END: PASS");
+}
+
+/// The same end-to-end check with the real Claude Code (through `claude-agent-acp`). Needs the
+/// adapter installed and Claude Code signed in, so it's opt-in:
+/// `cargo test claude_code_edits_a_file -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn claude_code_edits_a_file_in_a_worktree() {
+    use super::harness::{CLAUDE, Harness};
+    let exe = CLAUDE.program().expect("claude-agent-acp isn't installed: npm install -g @agentclientprotocol/claude-agent-acp, or set TAKO_CLAUDE_AGENT_ACP=/path/to/it");
+    println!("claude-agent-acp: {}", exe.display());
+
+    let root = tmp("claude-e2e").join("e2e-demo");
+    let repo = workspace::init_repo(&root).unwrap();
+    identity(&repo.root);
+    sh(&repo.root, "printf 'Demo\\n' > README.md && git add -A && git commit -qm readme");
+    let wt = workspace::create_worktree(&repo, "e2e-demo", "claude code end to end check", |s| println!("setup: {s:?}")).unwrap();
+    println!("worktree: {} on {}", wt.path.display(), wt.branch);
+
+    let cfg = SessionConfig { cwd: wt.path.clone(), model: None, effort: None, access: Access::Full };
+    let mut s = CLAUDE.start(&cfg).unwrap();
+    s.prompt("Create a file named hello.txt in the current directory containing exactly the line: hello from claude. Then append a second line to README.md that says: Edited by Claude Code. Do not touch any other files and do not commit.");
+    let t = Instant::now();
+    let mut all = vec![];
+    while t.elapsed() < Duration::from_secs(300) {
+        let ev = s.poll();
+        for e in &ev {
+            match e {
+                Event::Text(t) => print!("{t}"),
+                other => println!("\n[{other:?}]"),
+            }
+        }
+        all.extend(ev);
+        if all.iter().any(|e| matches!(e, Event::TurnEnd { .. } | Event::Exited { .. })) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!();
+    assert!(all.iter().any(|e| matches!(e, Event::Ready { .. })), "Claude Code never opened a session: {all:?}");
+    assert!(all.iter().any(|e| matches!(e, Event::TurnEnd { reason } if reason == "end_turn")), "the turn didn't finish: {all:?}");
+
+    let hello = fs::read_to_string(wt.path.join("hello.txt")).expect("Claude Code didn't create hello.txt");
+    assert_eq!(hello.trim(), "hello from claude");
+    let readme = fs::read_to_string(wt.path.join("README.md")).unwrap();
+    assert!(readme.contains("Edited by Claude Code"), "README.md: {readme}");
+    // the main checkout is untouched: the edit happened in the worktree
+    assert!(!repo.root.join("hello.txt").exists());
+
+    let st = git::status(&wt.path).unwrap();
+    println!("git status: {st:?}");
+    assert!(st.iter().any(|f| f.path == "hello.txt" && f.status == 'A'));
+    assert!(st.iter().any(|f| f.path == "README.md" && f.status == 'M' && f.add >= 1));
+    git::stage_all(&wt.path).unwrap();
+    let sha = git::commit(&wt.path, "claude code end to end check").unwrap();
+    println!("committed {sha} on {}", wt.branch);
+    assert!(git::status(&wt.path).unwrap().is_empty());
+
+    drop(s);
+    workspace::remove_worktree(&repo.root, &wt.path, &wt.branch).ok();
+    println!("CLAUDE CODE END TO END: PASS");
 }
 
 #[test]

@@ -47,6 +47,8 @@ pub struct SavedThread {
     pub path: String,
     pub pr: u32,
     pub pr_state: String,
+    /// The harness id ("omp", "claude"); empty in state saved before there was a choice.
+    pub agent: String,
 }
 
 fn pr_state_name(s: data::PrState) -> &'static str {
@@ -101,6 +103,7 @@ impl TakoApp {
             labels: self.sidebar.labels.iter().map(|l| (l.id.clone(), l.name.clone(), l.color)).collect(),
             projects: self.projects.iter().map(|p| (p.id.into(), p.name.into(), p.icon.into(), p.label.map(String::from))).collect(),
             ctx: BTreeMap::from([
+                ("agent".into(), self.ctx.agent.into()),
                 ("access".into(), self.ctx.access.into()),
                 ("env".into(), self.ctx.env.into()),
                 ("model".into(), self.ctx.model.clone()),
@@ -128,6 +131,7 @@ impl TakoApp {
                         path: t.path.clone()?,
                         pr: t.pr,
                         pr_state: pr_state_name(t.pr_state).into(),
+                        agent: t.agent.clone(),
                     })
                 })
                 .collect(),
@@ -198,6 +202,8 @@ impl TakoApp {
                     unread: false,
                     ago_min: 0,
                     path: Some(st.path.clone()),
+                    // chats from before the agent choice ran omp
+                    agent: if st.agent.is_empty() { "omp".into() } else { st.agent.clone() },
                 },
             );
             self.chat.set_transcript(
@@ -208,6 +214,9 @@ impl TakoApp {
         let c = &sv.ctx;
         if let Some(v) = c.get("access").and_then(|v| crate::ctx::ACCESS.iter().find(|a| a.id == v)) {
             self.ctx.access = v.id;
+        }
+        if let Some(h) = c.get("agent").and_then(|v| crate::agent::harness::find(v)) {
+            self.ctx.agent = h.id();
         }
         if let Some(v) = c.get("env") {
             self.ctx.env = crate::ctx::env(v).id;

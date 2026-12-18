@@ -1,16 +1,24 @@
 //! Projects on disk and per-chat worktrees.
 //!
-//! Each chat gets its own `git worktree` under `~/.tako/worktrees/<project>/<name>` on a new
-//! branch, so agents never edit the same files. A worktree holds exactly what git tracks:
-//! everything in `.gitignore` (`target/`, `node_modules/`, …) is left out, as git intends.
+//! Each chat gets its own git worktree under `~/.tako/worktrees/<project>/<name>` on a new
+//! branch, so agents never edit the same files.
 //!
-//! Opt-in warm builds: list ignored folders in `.worktreeinclude` in the repository root (one
-//! path per line, `#` comments) and they're cloned from the main checkout with copy-on-write
-//! (APFS `clonefile`, Btrfs/XFS reflinks) — almost no disk space, and the agent starts with a
-//! warm build. If the disk can't do copy-on-write they're skipped, never copied in full.
+//! - Base: the remote's default branch, fetched first (`origin/main`), so agents start from
+//!   current code rather than a stale local `main`. Offline or without a remote: the local one.
+//! - Checkout: `omp worktree add` clones the main checkout copy-on-write and rewrites only what
+//!   differs from the base, so a worktree costs almost no disk and ignored folders
+//!   (`node_modules`, build caches) come along warm. Without omp: a plain `git worktree add`.
+//! - Your edits in the main checkout never travel; its untracked `.env` files do, since agents
+//!   need them to run the app (omp's clone drops them on purpose).
 
-use super::{env, git};
-use std::path::{Path, PathBuf};
+use super::{env, git, omp};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// How long a new chat waits for `git fetch` before starting from what it already has.
+const FETCH_LIMIT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -118,9 +126,9 @@ pub fn slug(text: &str, max: usize) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
+    /// Fetching the base branch ("origin/main").
+    Fetching(String),
     CreatingWorktree,
-    /// Cloning an ignored folder (e.g. "target") with copy-on-write.
-    CloningCache(String),
     Ready,
 }
 
@@ -132,6 +140,7 @@ pub struct Worktree {
 
 /// Make a new worktree for `project` on a fresh branch `<prefix>/<name>` from the default branch.
 pub fn create_worktree(repo: &Repo, project: &str, name: &str, mut progress: impl FnMut(Step)) -> Result<Worktree, String> {
+    let base = base_commit(repo, &mut progress)?;
     progress(Step::CreatingWorktree);
     let base_name = slug(name, 32);
     let prefix = slug(project, 24);
@@ -150,75 +159,76 @@ pub fn create_worktree(repo: &Repo, project: &str, name: &str, mut progress: imp
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", env::tildify(parent)))?;
     }
-    let p = path.display().to_string();
-    let base = if git::git_ok(&repo.root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", repo.default_branch)]).is_some() { repo.default_branch.as_str() } else { "HEAD" };
-    git::git(&repo.root, &["worktree", "add", "-q", "-b", &branch, &p, base])?;
+    add_worktree(&repo.root, &path, &branch, &base)?;
+    copy_env_files(&repo.root, &path);
+    progress(Step::Ready);
+    Ok(Worktree { path, branch })
+}
 
-    for dir in cache_dirs(repo) {
-        progress(Step::CloningCache(dir.clone()));
-        let dst = path.join(&dir);
+/// The commit a new worktree starts from: `origin/<default>` after a fetch, so agents get current
+/// code. Offline, the last fetched `origin/<default>`; without a remote, the local default branch.
+fn base_commit(repo: &Repo, progress: &mut impl FnMut(Step)) -> Result<String, String> {
+    let commit = |r: &str| git::git_ok(&repo.root, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]);
+    let branch = &repo.default_branch;
+    if git::git_ok(&repo.root, &["remote", "get-url", "origin"]).is_some() {
+        progress(Step::Fetching(format!("origin/{branch}")));
+        if let Err(e) = git::fetch(&repo.root, "origin", branch, FETCH_LIMIT)
+            && env::log_enabled()
+        {
+            eprintln!("[worktree] fetch failed, using what's here: {e}");
+        }
+        if let Some(c) = commit(&format!("refs/remotes/origin/{branch}")) {
+            return Ok(c);
+        }
+    }
+    commit(&format!("refs/heads/{branch}")).or_else(|| commit("HEAD")).ok_or_else(|| format!("{} has no commits", env::tildify(&repo.root)))
+}
+
+/// `omp worktree add` (copy-on-write) when omp is installed, else `git worktree add`. The branch
+/// gets no upstream: its first push creates its own on the remote.
+fn add_worktree(root: &Path, path: &Path, branch: &str, base: &str) -> Result<(), String> {
+    if env::which("omp").is_some() {
+        match omp::worktree_add(root, path, branch, base) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if env::log_enabled() {
+                    eprintln!("[worktree] omp worktree add failed, using git: {e}");
+                }
+                // `create_worktree` picked a path and branch that didn't exist: whatever is there
+                // now is omp's half-made attempt
+                let _ = std::fs::remove_dir_all(path);
+                let _ = git::git(root, &["worktree", "prune"]);
+                let _ = git::git(root, &["branch", "-D", branch]);
+            }
+        }
+    }
+    let p = path.display().to_string();
+    git::git(root, &["worktree", "add", "-q", "--no-track", "-b", branch, &p, base]).map(|_| ())
+}
+
+/// Copy the main checkout's untracked and ignored `.env` files (`.env`, `.env.local`, …) into
+/// the worktree, keeping their paths; a file the worktree already has is left alone. Ignored
+/// folders aren't searched (`node_modules/x/.env` stays behind).
+fn copy_env_files(root: &Path, worktree: &Path) {
+    let untracked = git::git_ok(root, &["ls-files", "-z", "--others", "--exclude-standard"]);
+    let ignored = git::git_ok(root, &["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
+    for rel in untracked.iter().chain(ignored.iter()).flat_map(|s| s.split('\0')) {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if !(name == ".env" || name.starts_with(".env.")) {
+            continue;
+        }
+        let dst = worktree.join(rel);
         if dst.exists() {
             continue;
         }
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Err(e) = cow_clone(&repo.root.join(&dir), &dst) {
-            if env::log_enabled() {
-                eprintln!("[worktree] skipped {dir}: {e}");
-            }
+        if let Err(e) = std::fs::copy(root.join(rel), &dst)
+            && env::log_enabled()
+        {
+            eprintln!("[worktree] couldn't copy {rel}: {e}");
         }
-    }
-    progress(Step::Ready);
-    Ok(Worktree { path, branch })
-}
-
-/// Ignored folders to clone into a new worktree: only what `.worktreeinclude` lists (nothing
-/// without one), and only folders that exist and that git ignores, so tracked files are never
-/// duplicated.
-pub fn cache_dirs(repo: &Repo) -> Vec<String> {
-    let listed: Vec<String> = match std::fs::read_to_string(repo.root.join(".worktreeinclude")) {
-        Ok(s) => s.lines().map(|l| l.trim().trim_end_matches('/').to_string()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect(),
-        Err(_) => vec![],
-    };
-    listed
-        .into_iter()
-        .filter(|d| !d.contains("..") && !d.starts_with('/') && !d.starts_with(".git"))
-        .filter(|d| repo.root.join(d).is_dir())
-        .filter(|d| git::git_ok(&repo.root, &["check-ignore", "-q", d]).is_some())
-        .collect()
-}
-
-/// Copy-on-write clone of a directory tree. Errors (instead of copying for real) when the disk
-/// can't share blocks.
-pub fn cow_clone(src: &Path, dst: &Path) -> Result<(), String> {
-    // Clones only work within one volume, and macOS `cp -c` falls back to a full copy when it
-    // can't clone — so refuse up front if source and destination are on different disks.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-        let dst_parent = dst.parent().unwrap_or(dst);
-        if dev(src).is_none() || dev(src) != dev(dst_parent) {
-            return Err("source and worktree are on different disks".into());
-        }
-    }
-    let (s, d) = (src.display().to_string(), dst.display().to_string());
-    let out = if cfg!(target_os = "macos") {
-        // -c: clonefile(2) every file (APFS); fails rather than copying when it can't
-        std::process::Command::new("/bin/cp").args(["-cR", &s, &d]).output()
-    } else if cfg!(target_os = "linux") {
-        std::process::Command::new("cp").args(["-R", "--reflink=always", &s, &d]).output()
-    } else {
-        return Err("copy-on-write isn't supported on this platform".into());
-    }
-    .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        // don't leave a half-made copy behind
-        let _ = std::fs::remove_dir_all(dst);
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 

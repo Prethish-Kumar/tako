@@ -250,32 +250,33 @@ fn projects_worktrees_and_git() {
     // keep everything inside the temp dir
     unsafe { std::env::set_var("HOME", &home) };
 
-    // a project with a build cache that git ignores
+    // a project with a build cache and a .env that git ignores, and work in progress in the main checkout
     let repo_dir = home.join("code/demo");
     let repo = workspace::init_repo(&repo_dir).unwrap();
     identity(&repo.root);
     assert_eq!(repo.default_branch, "main");
-    sh(&repo.root, "printf 'target/\\n' > .gitignore && mkdir -p target/debug && echo cached > target/debug/x && echo one > a.txt && git add -A && git commit -qm base");
+    sh(&repo.root, "printf 'target/\\n.env\\n' > .gitignore && mkdir -p target/debug web && echo cached > target/debug/x && echo one > a.txt && echo page > web/index.html && git add -A && git commit -qm base");
+    sh(&repo.root, "echo SECRET=1 > .env && echo dirty >> a.txt && echo scratch > scratch.txt");
     assert!(workspace::open_repo(&home).is_err(), "home isn't a repo");
-    // ignored folders stay out of worktrees unless .worktreeinclude asks for them
-    assert!(workspace::cache_dirs(&repo).is_empty());
-    let plain = workspace::create_worktree(&repo, "demo", "plain", |_| {}).unwrap();
-    assert!(!plain.path.join("target").exists(), "target/ is gitignored");
-    fs::write(repo.root.join(".worktreeinclude"), "# warm builds\ntarget/\nnot-there\nREADME.md\n").unwrap();
-    assert_eq!(workspace::cache_dirs(&repo), vec!["target".to_string()], "only existing, ignored folders");
 
     let mut steps = vec![];
     let wt = workspace::create_worktree(&repo, "demo", "Fix the login bug!", |s| steps.push(s)).unwrap();
     assert_eq!(wt.branch, "demo/fix-the-login-bug");
     assert_eq!(wt.path, home.join(".tako/worktrees/demo/fix-the-login-bug"));
-    assert_eq!(steps.first(), Some(&workspace::Step::CreatingWorktree));
-    assert_eq!(steps.last(), Some(&workspace::Step::Ready));
-    assert!(steps.contains(&workspace::Step::CloningCache("target".into())));
-    assert!(wt.path.join("a.txt").exists());
-    // a second chat with the same name gets its own branch and folder
+    assert_eq!(steps, vec![workspace::Step::CreatingWorktree, workspace::Step::Ready], "no remote: nothing to fetch");
+    // the committed tree: the main checkout's edits and scratch files stay there
+    assert_eq!(fs::read_to_string(wt.path.join("a.txt")).unwrap(), "one\n");
+    assert!(!wt.path.join("scratch.txt").exists());
+    assert_eq!(fs::read_to_string(wt.path.join(".env")).unwrap(), "SECRET=1\n", "ignored .env is copied in");
+    // omp clones the main checkout, so ignored build caches come along; plain git leaves them out
+    assert_eq!(wt.path.join("target/debug/x").exists(), super::env::which("omp").is_some());
+
+    // a second chat with the same name gets its own branch and folder; an untracked .env.local
+    // (not ignored) in a subfolder travels too
+    sh(&repo.root, "echo API=2 > web/.env.local");
     let wt2 = workspace::create_worktree(&repo, "demo", "Fix the login bug!", |_| {}).unwrap();
     assert_eq!(wt2.branch, "demo/fix-the-login-bug-2");
-    workspace::remove_worktree(&repo.root, &plain.path, &plain.branch).unwrap();
+    assert_eq!(fs::read_to_string(wt2.path.join("web/.env.local")).unwrap(), "API=2\n");
 
     // edits show up in status with line counts
     let w = &wt.path;
@@ -285,7 +286,7 @@ fn projects_worktrees_and_git() {
     assert_eq!((st[0].path.as_str(), st[0].status, st[0].add, st[0].del, st[0].staged), ("a.txt", 'M', 1, 0, false));
     assert_eq!((st[1].path.as_str(), st[1].status, st[1].add), ("new.txt", 'A', 3));
     assert!(git::diff(w, "a.txt").contains("+two"));
-    assert_eq!(git::files(w), vec![".gitignore", "a.txt", "new.txt"]);
+    assert_eq!(git::files(w), vec![".gitignore", "a.txt", "new.txt", "web/index.html"]);
     assert!(git::diff(w, "new.txt").contains("+y"));
 
     git::stage(w, &["new.txt"]).unwrap();
@@ -337,6 +338,18 @@ fn projects_worktrees_and_git() {
     let cloned = workspace::clone_repo(&remote.display().to_string()).unwrap();
     assert_eq!(fs::canonicalize(&cloned.root).unwrap(), fs::canonicalize(home.join("code/remote")).unwrap());
     assert!(workspace::clone_repo(&remote.display().to_string()).is_err(), "already exists");
+
+    // new chats start from the remote's main, fetched, even when the local main is behind
+    identity(&cloned.root);
+    sh(&cloned.root, "echo fresh > fresh.txt && git add fresh.txt && git commit -qm fresh && git push -q origin main");
+    let mut steps = vec![];
+    let wt3 = workspace::create_worktree(&repo, "demo", "after fetch", |s| steps.push(s)).unwrap();
+    assert_eq!(steps.first(), Some(&workspace::Step::Fetching("origin/main".into())));
+    assert!(wt3.path.join("fresh.txt").exists(), "based on the fetched origin/main");
+    assert!(!repo.root.join("fresh.txt").exists(), "the main checkout isn't touched");
+    assert_eq!(fs::read_to_string(wt3.path.join("a.txt")).unwrap(), "one\n");
+    assert!(git::git_ok(&wt3.path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_none(), "no upstream until the first push");
+    workspace::remove_worktree(&repo.root, &wt3.path, &wt3.branch).unwrap();
 
     workspace::remove_worktree(&repo.root, &wt2.path, &wt2.branch).unwrap();
     assert!(!wt2.path.exists());

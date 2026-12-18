@@ -7,6 +7,9 @@
 //!   runs their sign-in (`login`, which asks us to open a URL and, for some, to paste a code)
 //!   and signs out (`get_logout_accounts` + `logout`). Credentials stay in omp's own store, so a
 //!   `omp login` in a terminal counts just the same.
+//! - Worktrees: `omp worktree add` makes a chat's worktree as a copy-on-write clone of the main
+//!   checkout (APFS `clonefile`, Linux reflinks), then rewrites only the files that differ from
+//!   the target commit. Ignored folders (`node_modules`, build caches) come along for free.
 
 use super::env;
 use serde_json::{Value, json};
@@ -244,6 +247,24 @@ pub fn config_get(key: &str) -> Option<Value> {
     let out = env::command("omp").args(["config", "get", key, "--json"]).stdin(Stdio::null()).output().ok()?;
     let v: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).ok()?;
     v.get("value").cloned()
+}
+
+/// `omp worktree add -b <branch> <path> <base>` from the repository at `root`. omp falls back
+/// to a plain checkout itself when the disk can't clone (or `worktree.clone` is off).
+pub fn worktree_add(root: &std::path::Path, path: &std::path::Path, branch: &str, base: &str) -> Result<(), String> {
+    let out = env::command("omp")
+        .args(["worktree", "add", "-q", "-b", branch])
+        .arg(path)
+        .arg(base)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run omp: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    if env::log_enabled() && !err.trim().is_empty() {
+        eprintln!("[omp worktree add] {}", err.trim());
+    }
+    if out.status.success() { Ok(()) } else { Err(err.trim().to_string()) }
 }
 
 /// Write an omp setting (global config); `value` is JSON (`true`, `[…]`).

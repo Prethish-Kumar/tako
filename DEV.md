@@ -61,10 +61,13 @@ GPUI (`gpui-pre` 0.3.12) + gpui-component via `gpui-kit` 0.10.
 Demo projects/chats (no path on disk) stay scripted. Projects added through **New project**
 (open a folder, clone, or start from scratch) are real repositories, and a prompt from Home on
 one of them:
-1. creates a git worktree at `~/.tako/worktrees/<project>/<name>` on a new branch
-   `<project>/<name>`. It holds what git tracks — `.gitignore`d folders are left out. To give
-   agents a warm build, list ignored folders (e.g. `target`, `node_modules`) in
-   `.worktreeinclude`; they're cloned with copy-on-write, never copied in full;
+1. fetches `origin/<default branch>` and creates a git worktree from it at
+   `~/.tako/worktrees/<project>/<name>` on a new branch `<project>/<name>` (no upstream; the first
+   push makes one). `omp worktree add` builds it as a copy-on-write clone of the main checkout and
+   rewrites only the files that differ, so it costs almost no disk and ignored folders
+   (`node_modules`, build caches) come along warm; omp's `worktree.clone = false` turns that off.
+   Edits in the main checkout don't travel; its untracked `.env` files are copied in. Without omp
+   it's a plain `git worktree add`; offline, the last fetched `origin/<default>`;
 2. starts a coding agent in it (`agent::harness::first_available()`, today omp via `omp acp`)
    and streams its events into the feed;
 3. the right panel shows the worktree's real git state: stage / unstage / discard, commit,
@@ -78,11 +81,11 @@ Code:
     (e.g. Claude Code via `claude-code-acp`, Codex via `codex-acp`); an agent with its own
     protocol implements `Harness` + `AgentSession` and maps its frames to `Event`.
   - `feed.rs` — builds the chat transcript (`Vec<Block>`) from events.
-  - `workspace.rs` — open / clone / init repos, create / remove worktrees, copy-on-write caches.
+  - `workspace.rs` — open / clone / init repos, create / remove worktrees.
   - `git.rs` — status with line counts, stage, commit, push, `gh` PRs. All non-interactive.
   - `omp.rs` — omp's model catalog (`omp models --json`, default from `omp config get modelRoles`),
     usage limits per account (`omp usage --json`), provider sign-in through `omp --mode rpc`
-    (`get_login_providers`, `login`, `logout`) and `omp config get/set`.
+    (`get_login_providers`, `login`, `logout`), `omp config get/set` and `omp worktree add`.
   - `env.rs` — finds `omp` / `git` / `gh` from a GUI app (adds ~/.bun/bin, /opt/homebrew/bin, …);
     `TAKO_OMP=/path/to/omp` etc. override; `TAKO_AGENT_LOG=1` logs protocol traffic to stderr.
 - `src/agent_ui.rs` — the app side: starting real chats, pumping events into the feed,

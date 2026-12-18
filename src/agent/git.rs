@@ -4,7 +4,8 @@ use super::env;
 use serde_json::Value;
 use std::{
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
 fn prepare(c: &mut Command, dir: &Path) {
@@ -49,6 +50,31 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 /// git that's allowed to "fail" (e.g. `rev-parse --verify`): Some(stdout) on success.
 pub fn git_ok(dir: &Path, args: &[&str]) -> Option<String> {
     output("git", dir, args).ok().filter(|o| o.status.success()).map(|o| text(&o))
+}
+
+/// `git fetch origin <branch>`, given up after `limit`: a hung network mustn't block a new chat.
+pub fn fetch(dir: &Path, remote: &str, branch: &str, limit: Duration) -> Result<(), String> {
+    let args = ["fetch", "-q", "--no-tags", remote, branch];
+    let mut c = env::command("git");
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    prepare(&mut c, dir);
+    if env::log_enabled() {
+        eprintln!("[git] {} (in {})", args.join(" "), dir.display());
+    }
+    let mut child = c.spawn().map_err(|e| format!("git: {e}"))?;
+    let deadline = Instant::now() + limit;
+    loop {
+        if child.try_wait().map_err(|e| format!("git: {e}"))?.is_some() {
+            let out = child.wait_with_output().map_err(|e| format!("git: {e}"))?;
+            return if out.status.success() { Ok(()) } else { Err(fail("git", &args, &out)) };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("git fetch gave up after {}s", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {

@@ -197,8 +197,8 @@ impl TakoApp {
                 let agent = harness::first_available().map(|h| h.name()).unwrap_or("agent");
                 if let Some(s) = self.chat.setup.get_mut(&id) {
                     s.label = Some(match step {
+                        workspace::Step::Fetching(base) => format!("Fetching {base}"),
                         workspace::Step::CreatingWorktree => "Creating worktree".into(),
-                        workspace::Step::CloningCache(dir) => format!("Cloning {dir} (copy-on-write)"),
                         workspace::Step::Ready => format!("Starting {agent}"),
                     });
                 }
